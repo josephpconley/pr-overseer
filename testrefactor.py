@@ -1688,7 +1688,7 @@ def process_repo(entry: dict[str, Any], cfg: dict[str, Any], *, mode: str, harne
             return rec
         rv.set_active_tier(rv.load_tiers(), "deep")
         res = rv.run_harness_chain(wt, build_prompt(repo, branch, cands, ci, cfg), harnesses_path,
-                                   runners=rv.FIX_RUNNERS)
+                                   runners=rv.FIX_RUNNERS, context=f"test-refactor {repo}")
         if res is None:
             rec["result"] = "deferred: no harness produced a result"
             _p(f"  ! {rec['result']}", err=True)
