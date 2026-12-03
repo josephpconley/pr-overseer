@@ -161,6 +161,26 @@ class ReviewOneWithPre(Base):
         self.assertEqual(self.posted, [("comment", "APPROVE", SHA)])
         self.assertEqual(self.merges(), [], log); self.assertIn("not merged: CI gate blocked merge", log)
 
+    def test_no_ci_checks_treats_as_green_and_merges(self):
+        exclude, info = rv.detect_latest_commit_harness(CLAUDE_META, None)
+        res, log = self.call_review_one([], (CLAUDE_META, exclude, info))
+        self.assertIsNotNone(res, log)
+        self.assertIn("CI (pre-review): no checks", log)
+        self.assertEqual(self.posted, [("comment", "APPROVE", SHA)])
+        m = self.merges()
+        self.assertEqual(len(m), 1, log)
+        self.assertIn("--match-head-commit", m[0])
+        self.assertIn("no CI checks", log)
+
+    def test_missing_rollup_still_fails_closed(self):
+        with mock.patch.object(rv, "fetch_ci_status", return_value={
+            "number": 121, "state": "OPEN", "isDraft": False, "headRefOid": SHA,
+            "statusCheckRollup": None, "mergeable": "MERGEABLE",
+        }):
+            ok, reason, _h, _ci = rv.ci_merge_gate("example-org/example-repo", 121, SHA)
+        self.assertFalse(ok)
+        self.assertIn("missing/unknown", reason)
+
     def test_ci_fetch_failure_fails_closed(self):
         exclude, info = rv.detect_latest_commit_harness(CLAUDE_META, None)
         res, log = self.call_review_one(None, (CLAUDE_META, exclude, info))

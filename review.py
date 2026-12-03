@@ -14,8 +14,9 @@ Merging is controlled per repo by repos.json "review_mode":
     own PRs in a shared repo without auto-merging.
 
 CI gate (all merge paths, incl. Dependabot SAFE_MERGE): admin_merge() is the only
-merge call and always runs ci_merge_gate() first — ALL checks must be green on the
-reviewed head SHA; pending / failing / unknown / no checks → no merge (fail closed).
+merge call and always runs ci_merge_gate() first — ALL reported checks must be green
+on the reviewed head SHA (no checks configured = green); pending / failing / unknown /
+status-fetch error → no merge (fail closed).
 
 Scope: review mode → only PRs with review-requested:@me. self_review mode → all open
 non-draft PRs authored by github_login (no review request needed), plus PRs that
@@ -2343,10 +2344,11 @@ def post_review_comment(repo: str, number: int, verdict: str, body: str,
 # ci_merge_gate() first. The gate re-fetches the PR from GitHub right before the
 # merge and only passes when the PR is open, not a draft, not conflicting, the
 # head SHA is known (and matches the reviewed SHA when given), and EVERY reported
-# check is passed (SUCCESS / NEUTRAL / SKIPPED). Pending, failing, unknown, no
-# checks at all, or any error fetching status → no merge. No ignore list here:
-# all checks must be green. The merge itself is pinned with --match-head-commit
-# so a push after the gate cannot be merged unchecked.
+# check is passed (SUCCESS / NEUTRAL / SKIPPED) — or no checks are configured on
+# the repo (empty statusCheckRollup list). Pending, failing, unknown, missing
+# statusCheckRollup, or any error fetching status → no merge. No ignore list here:
+# all reported checks must be green. The merge itself is pinned with
+# --match-head-commit so a push after the gate cannot be merged unchecked.
 
 def fetch_ci_status(repo: str, number: int) -> dict[str, Any] | None:
     cp = run(["gh", "pr", "view", str(number), "--repo", repo, "--json",
@@ -2383,7 +2385,7 @@ def ci_merge_gate(repo: str, number: int, expected_head: str | None = None
         if not isinstance(rollup, list):
             return False, "CI status missing/unknown (fail closed)", head, None
         ci = summarize_ci(rollup, None)   # strict: no ignored checks for merges
-        if ci["state"] != "green" or ci["failing"] or ci["pending"] or not ci["ok"]:
+        if ci["state"] not in ("green", "none") or ci["failing"] or ci["pending"]:
             return False, f"CI is {ci_label(ci)} — merges require ALL checks green", head, ci
         if (meta.get("mergeable") or "").upper() == "CONFLICTING":
             return False, "PR has merge conflicts", head, ci
@@ -2396,7 +2398,7 @@ def admin_merge(repo: str, number: int, method: str, expected_head: str | None =
                 ) -> tuple[bool, str]:
     """The ONLY merge entry point. Runs the fail-closed CI gate, then
     gh pr merge --<method> --admin --delete-branch --match-head-commit <gated sha>."""
-    ok, reason, head, _ci = ci_merge_gate(repo, number, expected_head)
+    ok, reason, head, ci = ci_merge_gate(repo, number, expected_head)
     if not ok or not head:
         return False, f"CI gate blocked merge: {reason}"
     print(f"    ci gate: pass ({reason})")
@@ -2407,7 +2409,8 @@ def admin_merge(repo: str, number: int, method: str, expected_head: str | None =
     )
     if cp.returncode != 0:
         return False, (cp.stderr or cp.stdout or "gh pr merge failed").strip()
-    return True, f"MERGED ({method}, admin, CI green @ {head[:10]})"
+    ci_note = "no CI checks" if (ci and ci.get("state") == "none") else "CI green"
+    return True, f"MERGED ({method}, admin, {ci_note} @ {head[:10]})"
 
 
 SOFT_APPROVAL_MARKER = "**Overseer soft approval"
@@ -3733,11 +3736,11 @@ def triage_dependabot_one(entry: dict[str, Any], repo_path: Path, pr: dict[str, 
         # Gate SAFE_MERGE on CI + mergeability (prefer CI green).
         final, gate_note = verdict, ""
         if verdict == "SAFE_MERGE":
-            # Fail closed: SAFE_MERGE needs ALL checks green (no ignore list, "no checks" = not green),
+            # Fail closed: SAFE_MERGE needs ALL reported checks green (no ignore list; no checks = green),
             # re-checked live from GitHub via the shared gate.
             strict = summarize_ci(meta.get("statusCheckRollup"), None)
             g_ok, g_reason, _h, _c = ci_merge_gate(repo, number, meta.get("headRefOid"))
-            if strict["state"] != "green":
+            if strict["state"] not in ("green", "none"):
                 final, gate_note = "HOLD", (f"Harness said SAFE_MERGE but CI is {ci_label(strict)}; "
                                             "merges require ALL checks green.")
             elif mergeable == "CONFLICTING":
