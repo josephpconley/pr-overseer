@@ -16,6 +16,9 @@ else
   python3 "$ROOT/review.py" --max-reviews 3 >"$TMP" 2>&1
 fi
 rc=$?
+# Health file (logs/health.json) + consecutive-failure alarm. A flock skip already
+# exited above and is not a failure. Health errors must not hide the tick.
+python3 "$ROOT/health.py" --record --exit-code "$rc" --log-file "$TMP" || true
 if [ "$rc" -ne 0 ] || grep -q '^Reviews written:' "$TMP" || grep -qE '^\s*!|^warning:' "$TMP"; then
   { echo "===== run start ====="; cat "$TMP"; echo "===== run end (exit $rc) ====="; } \
     | while IFS= read -r line; do printf '%s %s\n' "$(date -Iseconds)" "$line"; done >> "$LOG"

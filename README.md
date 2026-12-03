@@ -8,7 +8,7 @@
 | Model tiers + classifier gate | `~/workspace/ai/pr-overseer/tiers.json` (see "Model tiers" below) |
 | Stub AGENTS/CLAUDE/GEMINI/REVIEW.md | `~/workspace/ai/pr-overseer/stubs/` (written into throwaway PR worktrees only) |
 | Review mirrors | `~/workspace/ai/pr-overseer/reviews/<owner>__<repo>/PR-<N>.md` (Dependabot triage: `DEPENDABOT-PR-<N>.md`) |
-| Logs | `~/workspace/ai/pr-overseer/logs/` — cron output in `logs/cron.log`; per-run logs via `--log logs/<name>.log` |
+| Logs | `~/workspace/ai/pr-overseer/logs/` — cron output in `logs/cron.log`; tick health in `logs/health.json`; per-run logs via `--log logs/<name>.log` |
 | Cron | `crontab -e` (weekdays every 15 min 5am–9pm, plus 10pm) |
 | Weekly test-suite refactor | `testrefactor.py` via `pr-overseer-review --test-refactor` (cron Sunday 9pm `test-refactor-run.sh`, log `logs/test-refactor.log`; see "Weekly test-suite review" below) |
 
@@ -484,6 +484,8 @@ Every merge (self_review APPROVE and Dependabot SAFE_MERGE) goes through `admin_
 Cron runs `cron-run.sh`, which logs to `logs/cron.log` (timestamped, with start/end banners) only when a run had action — exit≠0, reviews written, or a `!`/warning line; idle scans write nothing.
 `prune-logs.sh` runs daily at 4:30am: drops cron.log lines older than 7 days (test-refactor.log: 35 days) and deletes other log files 7+ days old. Preview with `DRY=1 ./prune-logs.sh`.
 Pre-timestamp history is in `logs/cron.log.pre-timestamps` (auto-deleted after 7 days).
+
+Every completed tick also writes `logs/health.json` (gitignored) with `last_tick_at`, `last_success_at`, `last_exit_code`, `consecutive_failures`, `last_error_excerpt` (short, token-redacted), and `alerted`. A lock-busy flock skip is not a tick and is not a failure. After 3 consecutive non-zero exits (including a crash while loading `repos.json` before `review.py` gets into its main loop), `health.py` sends one email to `human_review.email_to` via the existing SMTP/sendmail path, then stays quiet until the first successful tick, which sends one `PR overseer recovered` email. Test: `python3 test_health.py`. Dry-run a record without sending: `python3 health.py --record --exit-code 1 --log-file /tmp/tick.log --dry-run`.
 
 
 ### Each PR is auto-reviewed at most once (except self_review REQUEST_CHANGES — see below)

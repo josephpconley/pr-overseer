@@ -10,6 +10,7 @@
 !/testrefactor.py
 !/test-refactor-run.sh
 !/cron-run.sh
+!/health.py
 !/prune-logs.sh
 !/README.md
 !/test_*.py
