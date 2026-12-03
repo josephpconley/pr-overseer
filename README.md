@@ -555,3 +555,19 @@ Before any worktree / prompt / harness work, each PR's **eligible harness set** 
 
 ## Quota detection (fixed 2026-11-06)
 `looks_like_quota()` no longer scans the review body. A clean exit with a `VERDICT:` line or ≥500 chars of output is never treated as a quota hit; otherwise only stderr (plus short stdout banners) is matched. Previously a PR whose topic mentioned "quota"/"rate limit" gave muse/cursor phantom 15-min cooldowns. Test: `python3 test_quota_detect.py`.
+
+## Harness login / auth alerts (added 2026-12-02)
+Whenever any harness (`muse`, `antigravity`/`agy`, `cursor`/`agent`, `claude`) fails with a login/authentication error (in reviews, the LLM classifier, `--address-feedback`, `--dependabot`, or `--test-refactor`), the overseer:
+
+1. **Detects it safely (`looks_like_auth_error()`):** matches CLI login prompts, `UNAUTHENTICATED`, `HTTP 401`, expired OAuth/session/refresh tokens, and invalid/missing API keys on stderr (or short non-verdict stdout), while ignoring clean outputs (`VERDICT:`, `FIX_STATUS:`, `DEPENDABOT_VERDICT:`, `TIER:`, or ≥500 chars) and non-auth failures (quota errors, `agy` headless permission denials).
+2. **Logs & fails over:** logs `! <harness> needs login (auth error, exit N): … → failover` (captured by `cron-run.sh`), sets a cooldown (`auth_cooldown_minutes`, default `default_cooldown_minutes` = 15m) in `harnesses.json`, does not count the failure toward `--max-reviews`, and immediately fails over to the next eligible harness.
+3. **Emails you (deduped):** sends an alert email (`[overseer] Harness login required: <Label> (<id>)`, header `X-Overseer: harness-auth-required`) using the existing email transport in `tiers.json` → `human_review` (optional recipient override: `auth_alert_email_to` in `harnesses.json`). Includes the error output, context, host, and the CLI command to log back in (optional per-harness override: `login_hint`).
+4. **Throttles reminders & auto-clears:** stamps `auth_needed_since`, `auth_alerted_at`, and `auth_error` on the harness entry in `harnesses.json`. Repeat emails for the same harness are suppressed for `auth_alert_reminder_hours` (default `24`; failed email attempts do not suppress retries). Once the harness succeeds again, the stored auth state is automatically cleared. Set `"auth_alert_enabled": false` in `harnesses.json` to disable auth alert emails.
+
+After logging back in, you can either wait for the short cooldown to expire or clear it immediately:
+
+```bash
+python3 review.py --clear-harness-auth muse   # or 'all'
+```
+
+Tests: `python3 test_harness_auth_alert.py`.

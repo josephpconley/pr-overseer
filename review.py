@@ -91,6 +91,35 @@ RESET_RE = re.compile(
     r"[A-Za-z]{3}\s+\d{1,2}|[A-Za-z]+day\s+\d{1,2}:\d{2}\s*[ap]?m?)",
     re.I,
 )
+AUTH_RE = re.compile(
+    r"(not logged in|you(?:'re| are) not logged in|please log ?in|please sign ?in|"
+    r"login required|sign[- ]?in required|"
+    r"needs? (?:to )?(?:log ?in|sign ?in|authenticate|re-?authenticate)|"
+    r"authentication required|authentication failed|failed to authenticate|"
+    r"auth(?:entication)?[_\s-]?error|\bunauthenticated\b|not authenticated|"
+    r"re-?authenticate|\bre-?login\b|log ?in again|sign ?in again|"
+    r"(?:please )?run [`'\"]?(?:/login|claude(?:\s+auth)?\s+login|agent\s+login|"
+    r"cursor-agent\s+login|muse\s+(?:login|auth)|agy\s+login)[`'\"]?|"
+    r"invalid api[- ]?key|api[- ]?key (?:is )?(?:missing|not set|invalid|expired|revoked)|"
+    r"missing (?:api[- ]?key|credentials|auth(?:entication)? token)|"
+    r"no credentials found|credentials? (?:have |are )?(?:expired|invalid|missing|not found)|"
+    r"(?:oauth|access|refresh|bearer|auth(?:entication)?) token (?:is |has )?"
+    r"(?:expired|invalid|revoked|missing|been expired|been revoked)|"
+    r"token (?:has )?(?:expired|been expired|been revoked)|"
+    r"failed to refresh (?:access |oauth |auth )?token|"
+    r"session (?:has )?(?:expired|invalidated)|invalid_grant|"
+    r"\bhttp(?:/\d(?:\.\d)?)?\s*401\b|\bstatus(?:[_\s-]?code)?[:=\s]+401\b|"
+    r"\b401\s+unauthorized\b|(?:^|[:\s])error:\s*unauthorized\b)",
+    re.I,
+)
+HARNESS_LOGIN_HINTS: dict[str, str] = {
+    "muse": "muse login",
+    "antigravity": "agy   (launch interactively to sign in)",
+    "cursor": "agent login",
+    "claude": "claude auth login   (or run `claude` and `/login`)",
+}
+DEFAULT_AUTH_ALERT_REMINDER_HOURS = 24
+_AUTH_STATE_KEYS = ("auth_needed_since", "auth_alerted_at", "auth_error")
 
 
 def now_utc() -> datetime:
@@ -639,6 +668,204 @@ def looks_like_quota(cp: subprocess.CompletedProcess[str]) -> bool:
     return bool(QUOTA_RE.search(blob))
 
 
+def looks_like_auth_error(cp: subprocess.CompletedProcess[str]) -> bool:
+    """Detect CLI login/authentication errors without tripping on real review/fix/triage text."""
+    out = (cp.stdout or "").strip()
+    err = cp.stderr or ""
+    if cp.returncode == 0 and (
+        len(out) >= QUOTA_REAL_OUTPUT_CHARS
+        or "VERDICT:" in out
+        or "FIX_STATUS:" in out
+        or "DEPENDABOT_VERDICT:" in out
+        or bool(CLASSIFY_TIER_RE.search(out))
+    ):
+        return False
+    blob = err if len(out) >= QUOTA_REAL_OUTPUT_CHARS else f"{err}\n{out}"
+    return bool(AUTH_RE.search(blob))
+
+
+def _parse_iso_utc(s: str | None) -> datetime | None:
+    if not s or not isinstance(s, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _auth_error_snippet(cp: subprocess.CompletedProcess[str], max_chars: int = 800) -> str:
+    err = (cp.stderr or "").strip()
+    out = (cp.stdout or "").strip()
+    parts = [p for p in (err, out if len(out) < QUOTA_REAL_OUTPUT_CHARS else "") if p]
+    text = "\n".join(parts) or f"exit {cp.returncode} (no output)"
+    return text if len(text) <= max_chars else text[:max_chars].rstrip() + "…"
+
+
+def harness_auth_email_content(harness: dict[str, Any], *, exit_code: int, error_text: str,
+                               context: str, cooldown_until: datetime,
+                               reminder_hours: float, is_reminder: bool,
+                               needed_since: str | None = None) -> tuple[str, str]:
+    import socket
+    hid = str(harness.get("id") or "?")
+    label = str(harness.get("label") or _HARNESS_LABELS.get(hid, hid))
+    bin_name = str(harness.get("bin") or hid)
+    hint = str(harness.get("login_hint") or HARNESS_LOGIN_HINTS.get(hid) or f"{bin_name} login")
+    host = socket.gethostname()
+    when = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    tag = " (reminder)" if is_reminder else ""
+    subject = f"[overseer] Harness login required{tag}: {label} ({hid})"
+    lines = [
+        f"PR overseer harness '{label}' ({hid}, binary: {bin_name}) needs to be logged in.",
+        "",
+        f"Host:       {host}",
+        f"When:       {when}",
+    ]
+    if context:
+        lines.append(f"Context:    {context}")
+    if needed_since:
+        lines.append(f"First seen: {needed_since}")
+    lines += [
+        f"Exit code:  {exit_code}",
+        "",
+        "How to log back in:",
+        f"  {hint}",
+        "",
+        "After logging in, the overseer will auto-recover and clear this alert once",
+        f"{hid} succeeds (or clear its cooldown immediately with:",
+        f"  python3 review.py --clear-harness-auth {hid}",
+        ").",
+        "",
+        f"In the meantime: failing over to other harnesses; {hid} is cooling down until "
+        f"{_fmt_local(cooldown_until)}.",
+        f"Further emails for {hid} are suppressed for {reminder_hours:g}h while it remains logged out.",
+        "",
+        "Error output:",
+        error_text.strip(),
+        "",
+    ]
+    return subject, "\n".join(lines)
+
+
+def handle_harness_auth_error(harness_data: dict[str, Any], harness_id: str,
+                              cp: subprocess.CompletedProcess[str],
+                              harnesses_path: Path | None = None, *,
+                              context: str = "",
+                              tiers_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Handle a harness login/auth failure: log, set cooldown, send deduped alert email, persist state."""
+    hpath = harnesses_path or HARNESSES_PATH
+    snippet = _auth_error_snippet(cp)
+    one = _one_line(snippet, 220)
+    print(f"    ! {harness_id} needs login (auth error, exit {cp.returncode}): {one} → failover",
+          file=sys.stderr)
+
+    cd_mins = int(harness_data.get("auth_cooldown_minutes")
+                  or harness_data.get("default_cooldown_minutes") or 15)
+    now = now_utc()
+    until = now + timedelta(minutes=cd_mins)
+    now_iso = now.isoformat().replace("+00:00", "Z")
+
+    entry = next((h for h in harness_data.get("harnesses", []) if h.get("id") == harness_id), None)
+    if entry is None:
+        entry = {"id": harness_id, "bin": harness_id}
+    entry["cooldown_until"] = until.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    if not entry.get("auth_needed_since"):
+        entry["auth_needed_since"] = now_iso
+    entry["auth_error"] = _one_line(snippet, 400)
+
+    enabled = harness_data.get("auth_alert_enabled", True)
+    try:
+        reminder_hours = float(harness_data.get("auth_alert_reminder_hours", DEFAULT_AUTH_ALERT_REMINDER_HOURS))
+    except (TypeError, ValueError):
+        reminder_hours = float(DEFAULT_AUTH_ALERT_REMINDER_HOURS)
+    reminder_hours = max(0.0, reminder_hours)
+
+    result: dict[str, Any] = {
+        "harness": harness_id,
+        "cooldown_until": entry["cooldown_until"],
+        "email": None,
+        "emailed": False,
+        "suppressed": False,
+    }
+
+    if not enabled:
+        result["email"] = "off (auth_alert_enabled=false)"
+        print(f"    harness-auth alert ({harness_id}): email disabled (auth_alert_enabled=false)")
+        save_json(hpath, harness_data)
+        return result
+
+    prev_alert = _parse_iso_utc(entry.get("auth_alerted_at"))
+    if prev_alert is not None and reminder_hours > 0 and (now - prev_alert) < timedelta(hours=reminder_hours):
+        next_at = prev_alert + timedelta(hours=reminder_hours)
+        result["suppressed"] = True
+        result["email"] = f"suppressed (already alerted {_fmt_local(prev_alert)}; next after {_fmt_local(next_at)})"
+        print(f"    harness-auth alert ({harness_id}): {result['email']}")
+        save_json(hpath, harness_data)
+        return result
+
+    cfg = tiers_cfg if tiers_cfg is not None else load_tiers()
+    hr = human_review_config(cfg)
+    override_to = harness_data.get("auth_alert_email_to")
+    if isinstance(override_to, str) and override_to.strip():
+        hr = dict(hr, email_to=override_to.strip())
+    subj, body = harness_auth_email_content(
+        entry, exit_code=cp.returncode, error_text=snippet, context=context,
+        cooldown_until=until, reminder_hours=reminder_hours,
+        is_reminder=(prev_alert is not None), needed_since=entry.get("auth_needed_since"),
+    )
+    status = send_overseer_email(hr, subj[:200], body, header_kind="harness-auth-required")
+    result["email"] = status
+    if status.startswith(("sent", "handed")):
+        entry["auth_alerted_at"] = now_iso
+        result["emailed"] = True
+        print(f"    harness-auth email ({harness_id}): {status}")
+    else:
+        print(f"    ! harness-auth email ({harness_id}): {status}", file=sys.stderr)
+    save_json(hpath, harness_data)
+    return result
+
+
+def clear_harness_auth_alert(harnesses_path: Path | None, harness_id: str, *, clear_cooldown: bool = False) -> bool:
+    """Clear stored auth-alert state for a harness (called automatically on success, or via CLI)."""
+    hpath = harnesses_path or HARNESSES_PATH
+    try:
+        data = load_json(hpath)
+    except (OSError, ValueError):
+        return False
+    changed = False
+    for h in data.get("harnesses", []):
+        if h.get("id") == harness_id:
+            for k in _AUTH_STATE_KEYS:
+                if k in h:
+                    h.pop(k, None)
+                    changed = True
+            if clear_cooldown and h.get("cooldown_until") is not None:
+                h["cooldown_until"] = None
+                changed = True
+            break
+    if changed:
+        save_json(hpath, data)
+    return changed
+
+
+def clear_harness_auth_cli(target: str, harnesses_path: Path) -> int:
+    data = load_json(harnesses_path)
+    ids = [h.get("id") for h in data.get("harnesses", []) if h.get("id")]
+    if target.lower() == "all":
+        targets = ids
+    elif target in ids:
+        targets = [target]
+    else:
+        print(f"unknown harness id {target!r} (valid: {', '.join(ids)} or 'all')", file=sys.stderr)
+        return 2
+    cleared = [hid for hid in targets if clear_harness_auth_alert(harnesses_path, hid, clear_cooldown=True)]
+    if cleared:
+        print(f"cleared auth alert + cooldown for: {', '.join(cleared)} ({harnesses_path})")
+    else:
+        print(f"nothing to clear for: {', '.join(targets)} ({harnesses_path})")
+    return 0
+
+
 # --- Pre-check: eligible harnesses before any worktree/prompt/harness work -----
 # A PR whose eligible set (harnesses.json order, minus cooldowns, minus the latest-commit
 # exclusion, minus unknown/missing binaries) is empty is skipped with one quiet line and does
@@ -711,7 +938,10 @@ def eligible_harnesses(harnesses_path: Path, exclude: dict[str, list[str]] | Non
             if when is not None and (next_free is None or when < next_free):
                 next_free = when
             shown = _fmt_local(when) if when else until
-            blocked.append(f"{hid} cooling down until {shown}")
+            if h.get("auth_needed_since"):
+                blocked.append(f"{hid} needs login (retry after {shown})")
+            else:
+                blocked.append(f"{hid} cooling down until {shown}")
         else:
             eligible.append(hid)
     return eligible, "; ".join(blocked), next_free
@@ -1428,6 +1658,9 @@ def run_classifier_llm(prompt: str, ccfg: dict[str, Any], harnesses_path: Path
             return None, f"classifier timed out after {timeout}s"
         except OSError as e:
             return None, f"classifier failed to start ({e})"
+        if looks_like_auth_error(cp):
+            handle_harness_auth_error(hdata, hid, cp, harnesses_path, context="classifier")
+            return None, f"classifier auth required; {hid} needs login"
         if looks_like_quota(cp):
             until = parse_cooldown(cp.stderr or "", cp.stdout or "",
                                    int(hdata.get("default_cooldown_minutes") or 15))
@@ -1438,6 +1671,8 @@ def run_classifier_llm(prompt: str, ccfg: dict[str, Any], harnesses_path: Path
         if cp.returncode != 0 or not m:
             return None, (f"classifier exit {cp.returncode}, unparseable: "
                           f"{_one_line(out or cp.stderr or '(no output)', 120)}")
+        if clear_harness_auth_alert(harnesses_path, hid):
+            print(f"    harness-auth cleared for {hid} (classifier succeeded)")
         r = CLASSIFY_REASON_RE.findall(out)
         return m[-1].lower(), _one_line(r[-1] if r else "(no reason given)")
     finally:
@@ -1763,7 +1998,8 @@ def read_smtp_password(path_s: str) -> str:
     return pw
 
 
-def send_smtp_email(hr: dict[str, Any], to: str, subject: str, body: str) -> str:
+def send_smtp_email(hr: dict[str, Any], to: str, subject: str, body: str,
+                    *, header_kind: str = "needs-human-review") -> str:
     """Built-in SMTP sender (smtplib, STARTTLS). Never logs or returns the password."""
     import smtplib
     import ssl
@@ -1779,7 +2015,7 @@ def send_smtp_email(hr: dict[str, Any], to: str, subject: str, body: str) -> str
         return f"skipped (smtp: password file unreadable: {e.__class__.__name__})"
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Subject"] = user, to, subject
-    msg["X-Overseer"] = "needs-human-review"
+    msg["X-Overseer"] = header_kind
     msg.set_content(body)
     try:
         with smtplib.SMTP(host, port, timeout=60) as srv:
@@ -1797,7 +2033,8 @@ def send_smtp_email(hr: dict[str, Any], to: str, subject: str, body: str) -> str
     return f"sent via smtp {host}:{port} as {user} to {to}"
 
 
-def send_human_review_email(hr: dict[str, Any], subject: str, body: str) -> str:
+def send_overseer_email(hr: dict[str, Any], subject: str, body: str,
+                        *, header_kind: str = "needs-human-review") -> str:
     """Pluggable email step: email_transport "smtp" → built-in smtplib sender; otherwise pipe an
     RFC 822 message to email_command (default sendmail -t).
     No recipient / missing binary / non-zero exit → returns a status string, never raises."""
@@ -1806,7 +2043,7 @@ def send_human_review_email(hr: dict[str, Any], subject: str, body: str) -> str:
         return "skipped (human_review.email_to not set)"
     if str(hr.get("email_transport") or "sendmail").lower() == "smtp":
         try:
-            return send_smtp_email(hr, to, subject, body)
+            return send_smtp_email(hr, to, subject, body, header_kind=header_kind)
         except Exception as e:  # noqa: BLE001 — never raise into the review
             return f"failed (smtp: {e.__class__.__name__})"
     cmd = hr.get("email_command") or HUMAN_REVIEW_DEFAULTS["email_command"]
@@ -1815,7 +2052,7 @@ def send_human_review_email(hr: dict[str, Any], subject: str, body: str) -> str:
     if not cmd or not (shutil.which(cmd[0]) or Path(cmd[0]).is_file()):
         return f"skipped ({cmd[0] if cmd else 'email_command'} not found)"
     msg = (f"To: {to}\nSubject: {subject}\nContent-Type: text/plain; charset=utf-8\n"
-           f"X-Overseer: needs-human-review\n\n{body}")
+           f"X-Overseer: {header_kind}\n\n{body}")
     try:
         cp = run(list(cmd), input_text=msg, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -1823,6 +2060,10 @@ def send_human_review_email(hr: dict[str, Any], subject: str, body: str) -> str:
     if cp.returncode != 0:
         return f"failed (exit {cp.returncode}: {_one_line(cp.stderr or cp.stdout, 160)})"
     return f"handed to {cmd[0]} for {to} (exit 0)"
+
+
+def send_human_review_email(hr: dict[str, Any], subject: str, body: str) -> str:
+    return send_overseer_email(hr, subject, body, header_kind="needs-human-review")
 
 
 def human_review_channels(hr: dict[str, Any]) -> set[str]:
@@ -2869,16 +3110,24 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                 print(f"    ! {hid} OSError: {e}; trying next", file=sys.stderr)
                 continue
 
+            if looks_like_auth_error(cp):
+                handle_harness_auth_error(harness_data, hid, cp, harnesses_path,
+                                          context=f"review {repo}#{number}")
+                continue
+
             if looks_like_quota(cp):
                 until = parse_cooldown(cp.stderr or "", cp.stdout or "", default_cd)
                 set_cooldown(harness_data, hid, until, harnesses_path)
                 print(f"    quota-like failure on {hid}; cooldown until {until.isoformat()} → failover")
                 continue
 
-            _note_harness_result()   # non-quota result (success or real failure)
+            _note_harness_result()   # non-quota/non-auth result (success or real failure)
             if cp.returncode != 0 and not (cp.stdout or "").strip():
                 print(f"    ! {hid} failed (exit {cp.returncode}); trying next: {(cp.stderr or '')[:400]}", file=sys.stderr)
                 continue
+            if cp.returncode == 0 and (cp.stdout or "").strip():
+                if clear_harness_auth_alert(harnesses_path, hid):
+                    print(f"    harness-auth cleared for {hid} (harness succeeded)")
 
             print(f"    harness_exit={cp.returncode} harness_stdout_chars={len(cp.stdout or '')} harness_stderr_chars={len(cp.stderr or '')}")
             body = (cp.stdout or "").strip() or (cp.stderr or "").strip() or "(empty review output)"
@@ -3225,7 +3474,8 @@ def _fix_one(repo: str, repo_path: Path, pr: dict[str, Any], st: dict[str, Any],
         print(f"    feedback_chars={len(feedback.get('body') or '')} diff_chars={len(diff)} prompt_chars={len(prompt)}")
         # Same tier as the review of this head (cached per head SHA → normally no extra classifier call).
         tier_label = apply_tier_for_pr(repo, number, harnesses_path, diff=diff, override=tier_override)
-        res = run_harness_chain(wt, prompt, harnesses_path, runners=FIX_RUNNERS)
+        res = run_harness_chain(wt, prompt, harnesses_path, runners=FIX_RUNNERS,
+                                context=f"address-feedback {repo}#{number}")
         if res is None:
             print("    defer: no fix harness ran; nothing recorded, retry next run")
             outcome.append("deferred (no fix harness ran)")
@@ -3584,6 +3834,7 @@ def run_harness_chain(wt: Path, prompt: str, harnesses_path: Path,
                       muse_tail: str | None = None,
                       runners: dict[str, Any] | None = None,
                       exclude: dict[str, list[str]] | None = None,
+                      context: str = "",
                       ) -> tuple[str, subprocess.CompletedProcess[str]] | None:
     """Same harness order/cooldown/failover as review_one (no --model). Returns (harness_id, cp).
 
@@ -3629,15 +3880,21 @@ def run_harness_chain(wt: Path, prompt: str, harnesses_path: Path,
         except (FileNotFoundError, OSError) as e:
             print(f"    ! {hid} failed to start ({e}); trying next", file=sys.stderr)
             continue
+        if looks_like_auth_error(cp):
+            handle_harness_auth_error(harness_data, hid, cp, harnesses_path, context=context)
+            continue
         if looks_like_quota(cp):
             until = parse_cooldown(cp.stderr or "", cp.stdout or "", default_cd)
             set_cooldown(harness_data, hid, until, harnesses_path)
             print(f"    quota-like failure on {hid}; cooldown until {until.isoformat()} → failover")
             continue
-        _note_harness_result()   # non-quota result (success or real failure)
+        _note_harness_result()   # non-quota/non-auth result (success or real failure)
         if cp.returncode != 0 and not (cp.stdout or "").strip():
             print(f"    ! {hid} failed (exit {cp.returncode}); trying next: {(cp.stderr or '')[:400]}", file=sys.stderr)
             continue
+        if cp.returncode == 0 and (cp.stdout or "").strip():
+            if clear_harness_auth_alert(harnesses_path, hid):
+                print(f"    harness-auth cleared for {hid} (harness succeeded)")
         print(f"    harness_exit={cp.returncode} harness_stdout_chars={len(cp.stdout or '')} model={_model_label(hid)}")
         return hid, cp
 
@@ -3716,7 +3973,8 @@ def triage_dependabot_one(entry: dict[str, Any], repo_path: Path, pr: dict[str, 
                 set_active_tier(tcfg, dtier)
                 print(f"    tier={dtier} source=dependabot reason=tiers.json dependabot_tier")
             try:
-                res = run_harness_chain(wt, prompt, harnesses_path, muse_tail=DEPENDABOT_MUSE_TAIL)
+                res = run_harness_chain(wt, prompt, harnesses_path, muse_tail=DEPENDABOT_MUSE_TAIL,
+                                        context=f"dependabot {repo}#{number}")
             finally:
                 set_active_tier(None, None)
             if res is None:
@@ -4059,6 +4317,9 @@ def main() -> int:
     parser.add_argument("--test-email", action="store_true",
                         help="Send ONE test email to tiers.json human_review.email_to via the configured "
                              "transport and report whether it worked (no lock, no reviews)")
+    parser.add_argument("--clear-harness-auth", metavar="HARNESS_ID", default=None,
+                        help="Clear stored login-alert state and cooldown for HARNESS_ID (or 'all') in "
+                             "harnesses.json after logging back in (no lock, no reviews)")
     dep.add_argument("--dependabot", action="store_true",
                      help="Triage open Dependabot PRs in all repos.json repos instead of the normal review loop. "
                           "DRY-RUN by default (harness runs, nothing posted/merged); add --live to merge/comment")
@@ -4092,13 +4353,15 @@ def main() -> int:
         if (args.repo and args.repo.lower() != u_repo.lower()) or (args.pr is not None and args.pr != u_num):
             parser.error(f"--repo/--pr conflict with the PR URL ({u_repo}#{u_num})")
         for flag in ("dependabot", "test_refactor", "sync_labels", "address_feedback", "release_human_review",
-                     "test_email"):
+                     "test_email", "clear_harness_auth"):
             if getattr(args, flag):
                 parser.error(f"a PR URL can't be combined with --{flag.replace('_', '-')}")
         args.repo, args.pr, args.force = u_repo, u_num, True
         URL_RUN = True
     if args.test_email:
         return test_email_cli()
+    if args.clear_harness_auth:
+        return clear_harness_auth_cli(args.clear_harness_auth, args.harnesses_config or HARNESSES_PATH)
     if args.release_human_review:
         if not args.repo or args.pr is None:
             parser.error("--release-human-review needs --repo OWNER/NAME and --pr N")
