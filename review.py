@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local PR overseer: review open PRs where you are a requested reviewer, via Muse/Antigravity/Cursor/Claude.
+"""Local PR overseer: review open PRs where you are a requested reviewer, via Muse/Cursor/Antigravity/Claude (order from harnesses.json).
 
 Writes .reviews/PR-<N>.md locally, then posts that review on GitHub: APPROVE (with body) when there are no blockers, or REQUEST_CHANGES when there are.
 
@@ -3791,7 +3791,7 @@ def _fix_one(repo: str, repo_path: Path, pr: dict[str, Any], st: dict[str, Any],
 # --- Dependabot triage (--dependabot) ------------------------------------------
 # Separate daily path. Normal review/self_review loops still skip Dependabot PRs.
 # For each open non-draft Dependabot PR (all repos.json repos, any review_mode):
-#   harness (same muse → antigravity → cursor → claude chain/failover, no --model) reads the diff
+#   harness (same muse → cursor → antigravity → claude chain/failover from harnesses.json, no --model) reads the diff
 #   + current usage and returns DEPENDABOT_VERDICT: SAFE_MERGE | NEEDS_CODE | HOLD.
 #   SAFE_MERGE + CI green/none + mergeable → admin merge (repo merge_method), then
 #   an audit comment. Anything else → comment @-mentioning CODEOWNERS (fallback

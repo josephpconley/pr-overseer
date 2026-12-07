@@ -17,7 +17,7 @@ Per opted-in repo (repos.json entry "test_refactor": true | {...overrides}):
     - Impact score: 0.6 * cost (max of CI median and local time, normalized) + 0.4 * low impact
       (no unique coverage, all skipped, retired, no assertions, mock-heavy) + 0.25 if flaky.
       Top `top_n` locally-runnable files become candidates with a suggested REBUILD / DELETE.
- 2. Harness step (deep tier models, normal Muse -> Antigravity -> Cursor -> Claude failover with the
+ 2. Harness step (deep tier models, normal Muse -> Cursor -> Antigravity -> Claude failover from harnesses.json, with the
     write-enabled fix runners): per candidate REBUILD (faster) / DELETE (low value) / KEEP, with a
     DECISION line + justification. Test files, fixtures and test config only.
  3. Guardrails (all must hold, else the branch is discarded): suite green before and after; only

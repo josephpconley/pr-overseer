@@ -21,7 +21,7 @@ PR worktrees are temporary, under each clone's sibling `.reviews-wt/`.
 # Local PR overseer
 
 Reviews open PRs across repos listed in `repos.json`: in `review` mode **only PRs where you are a requested reviewer** (`review-requested:@me`); in `self_review` mode **all open non-draft PRs authored by `github_login`** (no review request needed) **plus PRs that request your review**. Dependabot PRs are skipped here; they get a separate daily `--dependabot` triage (see below).
-Uses Muse → Antigravity (`agy`, Google's Gemini agent CLI) → Cursor Agent → Claude Code (priority in `harnesses.json`), with
+Uses Muse → Cursor Agent → Antigravity (`agy`, Google's Gemini agent CLI) → Claude Code (order comes from `harnesses.json`), with
 cooldown + failover on quota-like errors.
 
 **Models now come from `tiers.json` per PR tier (see "Model tiers" below).** Fallback pins when a tier has no entry / tiers.json is missing: Muse → `muse-wonder-1.0` (`MUSE_REVIEW_MODEL`), Antigravity → `gemini-4-hydrogen-medium` (`ANTIGRAVITY_MODEL`, Gemini 4 Hydrogen, pinned Nov 13, 2026). Cursor → `grok-4.7-high`, Claude → `claude-opus-5-5` (`_FALLBACK_MODELS`).
@@ -396,8 +396,8 @@ A top-level `test_refactor_defaults` object applies to every opted-in repo (see
 
 ### Refactor + guardrails (`--no-push` / `--live`)
 
-The top `top_n` REBUILD/DELETE files go to a **deep-tier** write harness (same Muse → Antigravity → Cursor →
-Claude failover and fix runners as address-feedback). It must print `DECISION: <path> | REBUILD|DELETE|KEEP |
+The top `top_n` REBUILD/DELETE files go to a **deep-tier** write harness (same Muse → Cursor → Antigravity →
+Claude failover and fix runners as address-feedback, order from `harnesses.json`). It must print `DECISION: <path> | REBUILD|DELETE|KEEP |
 <why>` per file and may edit only test files, test fixtures/helpers and test runner config. The overseer then
 re-runs everything and **discards the branch** unless all hold: suite green before and after; only test paths
 changed (`.github/workflows` only with `allow_ci_config`); ≤ `max_changed_lines`; coverage ≥ before −
@@ -451,13 +451,13 @@ for authoring-tool fingerprints and avoids that tool as reviewer:
 - **antigravity**: `antigravity-commits@google.com` (agy's commit identity) / login `antigravity` / `gemini[bot]` / "Gemini 4 Hydrogen" identities, "made with Antigravity/Gemini"
 
 Greptile/CodeRabbit body blocks are ignored; a bare word like "Claude" or a human named Claude doesn't count.
-It picks the first available harness (normal muse → antigravity → cursor → claude order) that isn't an author. If every
+It picks the first available harness (normal muse → cursor → antigravity → claude order from `harnesses.json`) that isn't an author. If every
 non-author is cooling down or already failed for this PR, it falls back to normal order and still reviews.
 Each pick is logged, e.g. `harness pick: cursor (skipped muse — PR commits look Muse-authored (3/3 commits))`.
 `--dry-run` also prints the pick. Doesn't change review_mode or merge behavior.
 
 ### Hard rule: never review with the model that made the latest commit
-Separately from the soft preference above, the overseer looks at **only the PR's latest commit** (`gh api repos/O/R/commits/<sha>` + `gh pr view` commits) and **excludes** that harness from the pick outright, failing over among the rest (muse → antigravity → cursor → claude order, cooldowns respected). Signals, strongest first:
+Separately from the soft preference above, the overseer looks at **only the PR's latest commit** (`gh api repos/O/R/commits/<sha>` + `gh pr view` commits) and **excludes** that harness from the pick outright, failing over among the rest (muse → cursor → antigravity → claude order from `harnesses.json`, cooldowns respected). Signals, strongest first:
 1. `Overseer-Fix-By: <muse|antigravity|cursor|claude>` trailer (written by the address-feedback fixer, below)
 2. commit author / committer login, name or email (e.g. `cursoragent@cursor.com`, `noreply@anthropic.com`, login `claude`/`cursoragent`/`muse`)
 3. `Co-authored-by:` / other trailers (`Co-authored-by: Cursor <cursoragent@cursor.com>`, `Co-Authored-By: Claude … <noreply@anthropic.com>`, `Made-with: Cursor`, Muse identities)
@@ -510,7 +510,7 @@ For **your own PRs in `self_review` repos only** (never `review` repos, never De
 
 "Commits since" = PR head ≠ the `<!-- overseer-reviewed-sha: … -->` marker in the comment (new comments carry it), else any commit dated after the verdict.
 
-**Fix** (`fix_one`): fresh PR-head worktree → harness chain in **write mode** (claude `--permission-mode acceptEdits`, cursor `agent -f`, muse exec without `--disable-write`, agy `--mode accept-edits`; normal muse → antigravity → cursor → claude order + cooldown failover), prompt = the RC review body + "only fix blockers, don't commit/push, say CANNOT_FIX if unfixable" → `git add -A` (excl. `.reviews`) → commit `overseer: address review feedback on PR #N` with `Overseer-Fix-By: <harness>` + `Co-authored-by:` trailers → re-check the remote branch hasn't moved → `git push origin HEAD:refs/heads/<branch>` (**never force**; fork PRs skipped). Nothing posted on GitHub by the fix itself. Next tick: CI pending → defer; then re-review (fixer is excluded as reviewer by the latest-commit rule) → APPROVE + green CI → merge; RC → another fix if under the cap.
+**Fix** (`fix_one`): fresh PR-head worktree → harness chain in **write mode** (claude `--permission-mode acceptEdits`, cursor `agent -f`, muse exec without `--disable-write`, agy `--mode accept-edits`; normal muse → cursor → antigravity → claude order from `harnesses.json` + cooldown failover), prompt = the RC review body + "only fix blockers, don't commit/push, say CANNOT_FIX if unfixable" → `git add -A` (excl. `.reviews`) → commit `overseer: address review feedback on PR #N` with `Overseer-Fix-By: <harness>` + `Co-authored-by:` trailers → re-check the remote branch hasn't moved → `git push origin HEAD:refs/heads/<branch>` (**never force**; fork PRs skipped). Nothing posted on GitHub by the fix itself. Next tick: CI pending → defer; then re-review (fixer is excluded as reviewer by the latest-commit rule) → APPROVE + green CI → merge; RC → another fix if under the cap.
 - Cap: `max_fix_attempts` (default **2**) per PR, and only **one** attempt per RC verdict if it produced no changes / CANNOT_FIX. State: `reviews/<owner>__<repo>/FIX-PR-<N>.json`; fix log: `FIX-PR-<N>-<ts>.md`. A pushed fix shows in cron.log as a written artifact.
 - Switch: top-level `"address_feedback"` in `repos.json` (per-repo `"address_feedback"` overrides). **Currently `false`** → cron only re-reviews RC PRs that got new commits; it never pushes. Set `true` to let cron push fixes.
 
@@ -539,8 +539,8 @@ pr-overseer-review --dependabot --address-feedback --repo your-org/your-repo --p
 
 - **Manual Dependabot fix** (`--dependabot --address-feedback --repo X --pr N`, added 2026-11-16; never run by cron, never with `--live`): when CI on a Dependabot PR is failing, a write-enabled harness (tier from the classifier, e.g. deep for a major bump) gets the failing GitHub Actions job logs and must keep the bump and adapt code/config/lockfile. The overseer then runs its own clean install + `typecheck`/`lint`/`test`/`build` (whichever scripts exist) in each package dir the PR touched and only commits and pushes to the Dependabot branch if all pass (`--no-push` to try it locally; `--force` to run on a PR whose CI is not failing). Pushing to the branch makes Dependabot stop rebasing it. Never merges; the attempt is recorded in `reviews/<owner>__<repo>/FIX-PR-N*.`
 - Scope: every repo in `repos.json`, **any `review_mode`**; open non-draft PRs by `app/dependabot`, oldest first. A repo with `"dependabot": false` in repos.json is skipped (per-repo opt-out, since Nov 18, 2026). `--max-dependabot` (default 20) caps PRs acted on per run (harness runs + conflict comments; CI-pending PRs are deferred and don't count).
-- Same harness chain as reviews (muse → antigravity → cursor → claude, cooldown/failover; only Muse/Antigravity pin `--model`), run read-only in a PR-head worktree. The prompt asks it to read the diff + release notes, grep current usage, and end with `RATIONALE: …` / `DEPENDABOT_VERDICT: SAFE_MERGE | NEEDS_CODE | HOLD`. No parseable verdict → HOLD.
-- **SAFE_MERGE** + ALL CI checks green (no CI = HOLD; see **CI gate**) + not conflicting → `gh pr merge --<merge_method> --admin --delete-branch`, then an audit comment. This applies in `review` repos too (Dependabot-only exception to "review never merges"). If CI is failing or the merge fails it is downgraded to HOLD.
+- Same harness chain as reviews (muse → cursor → antigravity → claude, order from `harnesses.json`, cooldown/failover; only Muse/Antigravity pin `--model`), run read-only in a PR-head worktree. The prompt asks it to read the diff + release notes, grep current usage, and end with `RATIONALE: …` / `DEPENDABOT_VERDICT: SAFE_MERGE | NEEDS_CODE | HOLD`. No parseable verdict → HOLD.
+- **SAFE_MERGE** + ALL CI checks green (no CI checks configured = green; see **CI gate**) + not conflicting → `gh pr merge --<merge_method> --admin --delete-branch`, then an audit comment. This applies in `review` repos too (Dependabot-only exception to "review never merges"). If CI is failing or the merge fails it is downgraded to HOLD.
 - **NEEDS_CODE / HOLD** (and CONFLICTING PRs, which skip the harness) → PR comment `**Overseer dependabot — VERDICT: …**` @-mentioning CODEOWNERS for the changed files (read from `origin/<base>`, last matching rule wins; `.github/CODEOWNERS`, `CODEOWNERS`, `docs/CODEOWNERS`). No CODEOWNERS / no match → `@github_login`.
 - CI still running → deferred to the next run (no harness, nothing posted).
 - Skips PRs already reviewed by `github_login` or carrying an `**Overseer self-review` / `**Overseer dependabot` comment from you (`--force` overrides). Comments are never deleted.
@@ -551,7 +551,7 @@ pr-overseer-review --dependabot --address-feedback --repo your-org/your-repo --p
 - Concurrency: cron-run.sh skips if a prior tick holds `.cron.lock` (flock); review.py also takes `.overseer.lock`, so manual runs never overlap cron. Cron passes `--max-reviews 3` (at most 3 PRs reviewed per tick); manual runs without the flag review all.
 
 ### No-harness pre-check (no wasted runs) — 2026-11-05
-Before any worktree / prompt / harness work, each PR's **eligible harness set** is computed (`eligible_harnesses()`: muse → antigravity → cursor → claude order, minus `cooldown_until` in harnesses.json, minus the latest-commit exclusion, minus binaries not on PATH; the fix path uses the same check against the write-mode runners). Empty set → one quiet line `skip PR #N … → no eligible review harness now (…); not counted toward --max-reviews, retry after HH:MM` (no `!`, so idle ticks don't touch cron.log) and the PR is retried on a later tick. The cooldown expiry times are the backoff: a deferred PR costs only the authorship `gh` lookups per tick until a harness frees up.
+Before any worktree / prompt / harness work, each PR's **eligible harness set** is computed (`eligible_harnesses()`: muse → cursor → antigravity → claude order from `harnesses.json`, minus `cooldown_until`, minus the latest-commit exclusion, minus binaries not on PATH; the fix path uses the same check against the write-mode runners). Empty set → one quiet line `skip PR #N … → no eligible review harness now (…); not counted toward --max-reviews, retry after HH:MM` (no `!`, so idle ticks don't touch cron.log) and the PR is retried on a later tick. The cooldown expiry times are the backoff: a deferred PR costs only the authorship `gh` lookups per tick until a harness frees up.
 `--max-reviews` now counts only PRs that reached a real harness result (non-quota output, a real failure, or a timeout) or wrote an artifact; CI-pending defers and quota-failover exhaustion (`(no harness result; not counted toward --max-reviews)`) don't eat the per-tick budget. Dependabot (`--dependabot`) logic is unchanged. Backup of the pre-change files: `.bak-20261105-preskip/`.
 
 ## Quota detection (fixed 2026-11-06)
