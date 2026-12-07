@@ -58,6 +58,7 @@ own -w/--worktree flags; the overseer creates and removes the worktree explicitl
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import json
 import os
@@ -66,6 +67,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -140,8 +142,8 @@ def save_json(path: Path, data: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-def run(cmd: list[str], *, cwd: Path | None = None, input_text: str | None = None,
-        timeout: int = 900) -> subprocess.CompletedProcess[str]:
+def _run_raw(cmd: list[str], *, cwd: Path | None = None, input_text: str | None = None,
+             timeout: int = 900) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -150,6 +152,184 @@ def run(cmd: list[str], *, cwd: Path | None = None, input_text: str | None = Non
         capture_output=True,
         timeout=timeout,
     )
+
+
+def run(cmd: list[str], *, cwd: Path | None = None, input_text: str | None = None,
+        timeout: int = 900) -> subprocess.CompletedProcess[str]:
+    """subprocess.run wrapper. Harness CLIs (muse / agy / agent / claude) additionally get one line
+    appended to logs/reviews.jsonl per invocation (see "Usage log" below); logging never raises."""
+    hid = _HARNESS_BINS.get(cmd[0]) if cmd else None
+    if hid is None:
+        return _run_raw(cmd, cwd=cwd, input_text=input_text, timeout=timeout)
+    t0 = time.monotonic()
+    try:
+        cp = _run_raw(cmd, cwd=cwd, input_text=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        usage_log_attempt(hid, cmd, None, time.monotonic() - t0, "timeout")
+        raise
+    except OSError:
+        usage_log_attempt(hid, cmd, None, time.monotonic() - t0, "failed_to_start")
+        raise
+    dur = time.monotonic() - t0
+    cp, usage = unwrap_harness_output(hid, cp)
+    usage_log_attempt(hid, cmd, cp, dur, None, usage)
+    return cp
+
+
+# --- Usage log: logs/reviews.jsonl (added Dec 7, 2026, Joe) --------------------------------------
+# One JSON line per harness invocation (ok / failed / quota / timeout, failover attempts, fixes,
+# Dependabot triage, classifier), written by run(); plus one "disposition" line per PR acted on
+# (record_summary()). Token / cost fields are filled ONLY when the harness CLI reports them (Claude
+# Code, Cursor agent and agy do, via --output-format json; Muse does not in text mode) and are null
+# otherwise; nothing is estimated. Writing the log can never fail a review (every path is wrapped).
+# prune-logs.sh keeps this file for USAGE_LOG_KEEP_DAYS (90). stats.py summarizes it.
+_DEFAULT_USAGE_LOG = ROOT / "logs" / "reviews.jsonl"
+USAGE_LOG = _DEFAULT_USAGE_LOG
+_HARNESS_BINS = {"muse": "muse", "agy": "antigravity", "agent": "cursor", "claude": "claude"}
+_USAGE_CTX: dict[str, Any] = {}      # repo / pr / mode of the work in progress
+_ACTIVE_TIER: str | None = None      # tier of the PR being worked on (set_active_tier)
+_USAGE_WARNED = False
+
+
+@contextlib.contextmanager
+def usage_context(repo: str | None, pr: int | None, mode: str | None):
+    prev = dict(_USAGE_CTX)
+    _USAGE_CTX.update(repo=repo, pr=pr, mode=mode)
+    try:
+        yield
+    finally:
+        _USAGE_CTX.clear()
+        _USAGE_CTX.update(prev)
+
+
+def _usage_append(rec: dict[str, Any]) -> None:
+    global _USAGE_WARNED
+    if "PYTEST_CURRENT_TEST" in os.environ and USAGE_LOG == _DEFAULT_USAGE_LOG:
+        return   # tests must not write the real log (they patch USAGE_LOG to a temp file)
+    try:
+        USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(rec, separators=(",", ":"), default=str) + "\n"
+        with USAGE_LOG.open("a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception as e:  # noqa: BLE001 — logging must never break a review
+        if not _USAGE_WARNED:
+            _USAGE_WARNED = True
+            print(f"    ! usage log write failed ({e!r}); continuing", file=sys.stderr)
+
+
+def _int_or_none(v: Any) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def unwrap_harness_output(hid: str, cp: subprocess.CompletedProcess[str]
+                          ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+    """Harnesses run with --output-format json (claude / agent / agy) print one JSON object. Return a
+    CompletedProcess whose stdout is the plain review text (so every caller parses VERDICT etc. exactly as
+    before) plus the usage the CLI reported ({} when none). Anything unparseable → (cp, {}) unchanged."""
+    try:
+        if hid not in ("claude", "cursor", "antigravity"):
+            return cp, {}
+        d: Any = json.loads((cp.stdout or "").strip())
+        if isinstance(d, list):
+            d = next((x for x in reversed(d) if isinstance(x, dict) and x.get("type") == "result"), None)
+        if not isinstance(d, dict):
+            return cp, {}
+        usage: dict[str, Any] = {}
+        u = d.get("usage") if isinstance(d.get("usage"), dict) else {}
+        if hid == "antigravity":
+            if "response" not in d and "status" not in d:
+                return cp, {}
+            text = d.get("response")
+            usage = {"input_tokens": _int_or_none(u.get("input_tokens")),
+                     "output_tokens": _int_or_none(u.get("output_tokens")),
+                     "cache_read_tokens": _int_or_none(u.get("cache_read_tokens")),
+                     "reasoning_tokens": _int_or_none(u.get("thinking_tokens")),
+                     "total_tokens": _int_or_none(u.get("total_tokens"))}
+        else:
+            if d.get("type") != "result":
+                return cp, {}
+            text = d.get("result")
+            if hid == "claude":
+                mu = d.get("modelUsage") if isinstance(d.get("modelUsage"), dict) else {}
+                cost = d.get("total_cost_usd")
+                usage = {"input_tokens": _int_or_none(u.get("input_tokens")),
+                         "output_tokens": _int_or_none(u.get("output_tokens")),
+                         "cache_read_tokens": _int_or_none(u.get("cache_read_input_tokens")),
+                         "cache_write_tokens": _int_or_none(u.get("cache_creation_input_tokens")),
+                         "cost_usd": float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
+                         "model_reported": ",".join(sorted(mu)) or None}
+            else:
+                usage = {"input_tokens": _int_or_none(u.get("inputTokens")),
+                         "output_tokens": _int_or_none(u.get("outputTokens")),
+                         "cache_read_tokens": _int_or_none(u.get("cacheReadTokens")),
+                         "cache_write_tokens": _int_or_none(u.get("cacheWriteTokens")),
+                         "reasoning_tokens": _int_or_none(u.get("reasoningTokens"))}
+        text = text if isinstance(text, str) else ""
+        err = cp.stderr or ""
+        if not err and isinstance(d.get("error"), str):
+            err = d["error"]
+        return subprocess.CompletedProcess(cp.args, cp.returncode, text, err), usage
+    except Exception:  # noqa: BLE001 — not JSON / unexpected shape: leave the output untouched
+        return cp, {}
+
+
+def _cmd_model(cmd: list[str]) -> str:
+    try:
+        i = cmd.index("--model")
+        return cmd[i + 1]
+    except (ValueError, IndexError):
+        return "cli-default"
+
+
+def usage_log_attempt(hid: str, cmd: list[str], cp: subprocess.CompletedProcess[str] | None,
+                      duration: float, outcome: str | None, usage: dict[str, Any] | None = None) -> None:
+    try:
+        mode = _USAGE_CTX.get("mode")
+        out = (cp.stdout or "") if cp is not None else ""
+        if outcome is None and cp is not None:
+            if looks_like_quota(cp):
+                outcome = "quota"
+            elif cp.returncode != 0:
+                outcome = "failed"
+            elif not out.strip():
+                outcome = "empty"
+            else:
+                outcome = "ok"
+        verdict = None
+        if cp is not None and out:
+            if mode == "dependabot":
+                verdict = parse_dependabot_verdict(out)[0]
+            elif mode == "fix":
+                m = FIX_STATUS_RE.findall(out)
+                verdict = m[-1].upper() if m else None
+            elif mode in ("review", "self_review"):
+                verdict = parse_verdict(out)
+        u = usage or {}
+        rec = {"kind": "attempt", "ts": now_utc().isoformat(timespec="seconds").replace("+00:00", "Z"),
+               "repo": _USAGE_CTX.get("repo"), "pr": _USAGE_CTX.get("pr"), "mode": mode,
+               "harness": hid, "model": _cmd_model(cmd), "model_reported": u.get("model_reported"),
+               "tier": _ACTIVE_TIER, "verdict": verdict,
+               "exit_code": cp.returncode if cp is not None else None,
+               "duration_s": round(duration, 1), "outcome": outcome,
+               "input_tokens": u.get("input_tokens"), "output_tokens": u.get("output_tokens"),
+               "cache_read_tokens": u.get("cache_read_tokens"), "cache_write_tokens": u.get("cache_write_tokens"),
+               "reasoning_tokens": u.get("reasoning_tokens"), "total_tokens": u.get("total_tokens"),
+               "cost_usd": u.get("cost_usd")}
+        _usage_append(rec)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_MERGED_RE = re.compile(r"(?:^|;\s*)merged(?:\s*;|$)")
+
+
+def usage_log_disposition(repo: str, number: int, kind: str, result: str) -> None:
+    try:
+        _usage_append({"kind": "disposition", "ts": now_utc().isoformat(timespec="seconds").replace("+00:00", "Z"),
+                       "repo": repo, "pr": number, "mode": kind, "result": result,
+                       "merged": bool(_MERGED_RE.search(result or ""))})
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # --- Never mention the overseer in PR titles / descriptions (Joe, Nov 18, 2026) ---------------------
@@ -893,6 +1073,7 @@ def pr_url(repo: str, number: int) -> str:
 
 def record_summary(repo: str, number: int, kind: str, result: str) -> None:
     RUN_SUMMARY.append({"url": pr_url(repo, number), "kind": kind, "result": result})
+    usage_log_disposition(repo, number, kind, result)
 
 
 def print_run_summary() -> None:
@@ -1258,7 +1439,7 @@ def run_claude(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[str]
         [
             "claude", "-p", *_model_args("claude"), "--effort", CLAUDE_EFFORT,
             "--allowedTools", "Read,Glob,Grep",
-            "--output-format", "text",
+            "--output-format", "json",
         ],
         cwd=repo_path,
         input_text=prompt,
@@ -1274,7 +1455,7 @@ def run_cursor(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[str]
             "--mode", "ask",
             "--trust",
             "--workspace", str(repo_path),
-            "--output-format", "text",
+            "--output-format", "json",
         ],
         cwd=repo_path,
         input_text=prompt,
@@ -1423,7 +1604,7 @@ def run_antigravity(repo_path: Path, prompt: str, pointer_tail: str | None = Non
              "--mode", "plan", "--sandbox",
              "--settings", ANTIGRAVITY_REVIEW_SETTINGS,
              "--print-timeout", ANTIGRAVITY_PRINT_TIMEOUT,
-             "--output-format", "text"],
+             "--output-format", "json"],
             cwd=repo_path, input_text="", timeout=900,
         ))
     finally:
@@ -1481,7 +1662,9 @@ def load_tiers(path: Path | None = None) -> dict[str, Any] | None:
 
 
 def set_active_tier(cfg: dict[str, Any] | None, tier: str | None) -> None:
+    global _ACTIVE_TIER
     _ACTIVE_MODELS.clear()
+    _ACTIVE_TIER = tier if (cfg and tier) else None
     if not cfg or not tier:
         return
     models = (cfg.get("tiers") or {}).get(tier) or {}
@@ -1644,7 +1827,7 @@ def run_classifier_llm(prompt: str, ccfg: dict[str, Any], harnesses_path: Path
         if hid == "antigravity":
             cmd = ["agy", "-p", prompt, "--model", model, "--mode", "plan", "--sandbox",
                    "--settings", ANTIGRAVITY_REVIEW_SETTINGS, "--print-timeout", f"{max(30, timeout - 15)}s",
-                   "--output-format", "text"]
+                   "--output-format", "json"]
         elif hid == "muse":
             cmd = ["muse", "exec", "--workspace", str(tmp), "--trust-workspace", "--disable-write",
                    "--model", model, "--reasoning-effort", MUSE_EFFORT, "--approval-mode", "never",
@@ -1753,7 +1936,8 @@ def classify_pr(repo: str, number: int, cfg: dict[str, Any], harnesses_path: Pat
         if not use_llm:
             return "?", f"{reason} → would ask classifier ({ccfg.get('harness', 'antigravity')} "\
                         f"{ccfg.get('model', 'gemini-4-hydrogen-medium')})", "llm-pending"
-        t, why = run_classifier_llm(build_classifier_prompt(repo, meta, diff, ccfg), ccfg, harnesses_path)
+        with usage_context(repo, number, "classifier"):
+            t, why = run_classifier_llm(build_classifier_prompt(repo, meta, diff, ccfg), ccfg, harnesses_path)
         if t is None:
             return fail_tier, why, "fallback"
         tier, reason, source = t, why, "llm"
@@ -2349,7 +2533,7 @@ def run_claude_fix(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[
     return run(
         ["claude", "-p", *_model_args("claude"), "--effort", CLAUDE_EFFORT, "--permission-mode", "acceptEdits",
          "--allowedTools", "Read,Glob,Grep,Edit,Write,MultiEdit",
-         "--output-format", "text"],
+         "--output-format", "json"],
         cwd=repo_path, input_text=prompt, timeout=FIX_TIMEOUT,
     )
 
@@ -2357,7 +2541,7 @@ def run_claude_fix(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[
 def run_cursor_fix(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[str]:
     # Default (agent) mode instead of --mode ask; --force so headless edits apply.
     return run(
-        ["agent", "-p", *_model_args("cursor"), "--force", "--trust", "--workspace", str(repo_path), "--output-format", "text"],
+        ["agent", "-p", *_model_args("cursor"), "--force", "--trust", "--workspace", str(repo_path), "--output-format", "json"],
         cwd=repo_path, input_text=prompt, timeout=FIX_TIMEOUT,
     )
 
@@ -2403,7 +2587,7 @@ def run_antigravity_fix(repo_path: Path, prompt: str) -> subprocess.CompletedPro
              "--mode", "accept-edits", "--sandbox",
              "--settings", ANTIGRAVITY_FIX_SETTINGS,
              "--print-timeout", f"{FIX_TIMEOUT - 30}s",
-             "--output-format", "text"],
+             "--output-format", "json"],
             cwd=repo_path, input_text="", timeout=FIX_TIMEOUT,
         ))
         if cp.returncode != 0 and not (cp.stdout or "").strip():
@@ -2997,8 +3181,9 @@ def review_one(repo: str, repo_path: Path, pr: dict[str, Any],
     number = int(pr["number"])
     outcome: list[str] = []   # end-of-run summary parts, recorded in the finally below
     try:
-        return _review_one(repo, repo_path, pr, harness_data, harnesses_path, mode, merge_method, login,
-                           pre, tier_override, merge_on_approve, number, outcome)
+        with usage_context(repo, number, mode):
+            return _review_one(repo, repo_path, pr, harness_data, harnesses_path, mode, merge_method, login,
+                               pre, tier_override, merge_on_approve, number, outcome)
     finally:
         record_summary(repo, number, "review", "; ".join(outcome) or "no result")
 
@@ -3429,10 +3614,11 @@ def fix_one(repo: str, repo_path: Path, pr: dict[str, Any], st: dict[str, Any],
     tag = "" if push else "[no-push] "
     fix_outcome: list[str] = []
     try:
-        return _fix_one(repo, repo_path, pr, st, harnesses_path, push=push, max_fix=max_fix,
-                        tier_override=tier_override, prompt_override=prompt_override,
-                        commit_msg_override=commit_msg_override, verify=verify, number=number, tag=tag,
-                        outcome=fix_outcome)
+        with usage_context(repo, number, "fix"):
+            return _fix_one(repo, repo_path, pr, st, harnesses_path, push=push, max_fix=max_fix,
+                            tier_override=tier_override, prompt_override=prompt_override,
+                            commit_msg_override=commit_msg_override, verify=verify, number=number, tag=tag,
+                            outcome=fix_outcome)
     finally:
         record_summary(repo, number, "address-feedback" + ("" if push else " (no-push)"),
                        "; ".join(fix_outcome) or "no result")
@@ -3931,6 +4117,12 @@ def dependabot_comment(verdict: str, headline: str, mentions: list[str] | None, 
 
 def triage_dependabot_one(entry: dict[str, Any], repo_path: Path, pr: dict[str, Any], login: str,
                           harnesses_path: Path, live: bool, list_only: bool) -> str:
+    with usage_context(entry.get("repo"), int(pr["number"]), "dependabot"):
+        return _triage_dependabot_one(entry, repo_path, pr, login, harnesses_path, live, list_only)
+
+
+def _triage_dependabot_one(entry: dict[str, Any], repo_path: Path, pr: dict[str, Any], login: str,
+                           harnesses_path: Path, live: bool, list_only: bool) -> str:
     """Returns outcome: merged | commented | would-merge | would-comment | deferred | listed | error."""
     repo = entry["repo"]
     number = int(pr["number"])

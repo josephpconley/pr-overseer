@@ -9,6 +9,7 @@
 | Stub AGENTS/CLAUDE/GEMINI/REVIEW.md | `~/workspace/ai/pr-overseer/stubs/` (written into throwaway PR worktrees only) |
 | Review mirrors | `~/workspace/ai/pr-overseer/reviews/<owner>__<repo>/PR-<N>.md` (Dependabot triage: `DEPENDABOT-PR-<N>.md`) |
 | Logs | `~/workspace/ai/pr-overseer/logs/` — cron output in `logs/cron.log`; tick health in `logs/health.json`; per-run logs via `--log logs/<name>.log` |
+| Usage log + weekly stats | `logs/reviews.jsonl` (one line per harness attempt, written by `review.py`) and `stats.py` (see "Usage log and weekly stats" below) |
 | Cron | `crontab -e` (weekdays every 15 min 5am–9pm, plus 10pm) |
 | Weekly test-suite refactor | `testrefactor.py` via `pr-overseer-review --test-refactor` (cron Sunday 9pm `test-refactor-run.sh`, log `logs/test-refactor.log`; see "Weekly test-suite review" below) |
 
@@ -482,7 +483,7 @@ Every merge (self_review APPROVE and Dependabot SAFE_MERGE) goes through `admin_
 
 ## Cron logging
 Cron runs `cron-run.sh`, which logs to `logs/cron.log` (timestamped, with start/end banners) only when a run had action — exit≠0, reviews written, or a `!`/warning line; idle scans write nothing.
-`prune-logs.sh` runs daily at 4:30am: drops cron.log lines older than 7 days (test-refactor.log: 35 days) and deletes other log files 7+ days old. Preview with `DRY=1 ./prune-logs.sh`.
+`prune-logs.sh` runs daily at 4:30am: drops cron.log lines older than 7 days (test-refactor.log: 35 days), trims `reviews.jsonl` lines older than 90 days (the file itself is never deleted), and deletes other log files 7+ days old. Preview with `DRY=1 ./prune-logs.sh`.
 Pre-timestamp history is in `logs/cron.log.pre-timestamps` (auto-deleted after 7 days).
 
 Every completed tick also writes `logs/health.json` (gitignored) with `last_tick_at`, `last_success_at`, `last_exit_code`, `consecutive_failures`, `last_error_excerpt` (short, token-redacted), and `alerted`. A lock-busy flock skip is not a tick and is not a failure. After 3 consecutive non-zero exits (including a crash while loading `repos.json` before `review.py` gets into its main loop), `health.py` sends one email to `human_review.email_to` via the existing SMTP/sendmail path, then stays quiet until the first successful tick, which sends one `PR overseer recovered` email. Test: `python3 test_health.py`. Dry-run a record without sending: `python3 health.py --record --exit-code 1 --log-file /tmp/tick.log --dry-run`.
@@ -571,3 +572,13 @@ python3 review.py --clear-harness-auth muse   # or 'all'
 ```
 
 Tests: `python3 test_harness_auth_alert.py`.
+
+## Usage log and weekly stats (added 2026-12-07)
+**`logs/reviews.jsonl`** gets one JSON line per harness CLI invocation (`run()` in review.py wraps muse / agy / agent / claude): reviews, failover attempts, address-feedback fixes, Dependabot triage, the tier classifier and the test-refactor harness. Fields: `kind: "attempt"`, `ts` (UTC, end of the attempt), `repo`, `pr`, `mode` (`review` | `self_review` | `fix` | `dependabot` | `classifier` | `test_refactor`), `harness`, `model` (the `--model` the overseer passed, `cli-default` if none), `model_reported`, `tier`, `verdict` (APPROVE / REQUEST_CHANGES, FIX_STATUS for fixes, Dependabot verdict), `exit_code`, `duration_s`, `outcome` (`ok` | `failed` | `quota` | `timeout` | `empty` | `failed_to_start`) and the token / cost fields `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `total_tokens`, `cost_usd`. Every PR acted on also gets one `kind: "disposition"` line (from `record_summary()`): the end-of-run result string (`APPROVE by muse muse-wonder-1.0; merged`, `... not merged (merge_on_approve=false)`, `review withheld`, `deferred (...)`) and a `merged` flag.
+* **Token / cost fields are filled only when the CLI reports them, otherwise `null`; nothing is estimated.** Claude Code (`--output-format json`: input / output / cache read / cache write tokens + `total_cost_usd`), Cursor `agent` (`--output-format json`: input / output / cache read / cache write / reasoning tokens, no cost) and Antigravity `agy` (`--output-format json`: input / output / cache read / thinking / total tokens, no cost) report usage. Muse (`muse exec`) prints plain text only in the mode the overseer uses, so its tokens are always `null`; `muse exec --json` has a `run.usage` event but it was not adopted because no successful run could be inspected to confirm its shape (revisit once Muse billing works; the 402 billing error on the XPS currently fails every Muse run as a quota hit).
+* Those three harnesses now run with `--output-format json`; `run()` unwraps the JSON (`result` / `response`) back to the same plain review text, so verdict parsing, quota detection and everything downstream are unchanged. Unparseable output is passed through untouched.
+* Writing the log can never fail a review (all paths are wrapped in try/except; one stderr warning per process if the file can't be written). pytest runs never write the real file.
+* `prune-logs.sh` keeps the file and only trims lines older than 90 days.
+
+**`stats.py`** (read-only): `python3 stats.py [--since 7d|12h|2w|2026-12-01] [--json]`. Combines `reviews.jsonl`, the `reviews/*/PR-N.md` / `DEPENDABOT-PR-N.md` / `HUMAN-PR-N.json` headers (for anything the jsonl predates, deduped by repo + PR + harness within 10 minutes) and `cron.log` (failed ticks, quota hits, harness failures, skips; 7-day retention, and "Run summary" merges for time before the first logged disposition). Output: total reviews, by repo, verdicts, tier mix, by harness / model (count, avg / max duration), Dependabot triages, fix attempts, failovers and failures, merges, PRs flagged for human review, token and cost totals per harness ("not reported" where null). Review headers keep only the latest review per PR, so counts for windows that predate `reviews.jsonl` undercount re-reviews and have no durations or tokens.
+Weekly routine command: `cd ~/workspace/ai/pr-overseer && python3 stats.py --since 7d`. Tests: `python3 -m pytest -q test_stats.py`.
