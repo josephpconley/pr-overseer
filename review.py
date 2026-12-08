@@ -60,6 +60,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fnmatch
+import inspect
 import json
 import os
 import re
@@ -123,6 +124,17 @@ HARNESS_LOGIN_HINTS: dict[str, str] = {
 }
 DEFAULT_AUTH_ALERT_REMINDER_HOURS = 24
 _AUTH_STATE_KEYS = ("auth_needed_since", "auth_alerted_at", "auth_error")
+DEFAULT_HARNESS_AUTH_STATUS_PATH = ROOT / "logs" / "harness-auth.json"
+DEFAULT_AUTH_PROBE_TIMEOUT = 60
+_AUTH_PROBE_PROMPT = "Reply with exactly OK. Do not read files, edit files, or run any commands."
+_AUTH_PROBE_POINTER_TAIL = "Reply with exactly OK. Do not read files, edit files, or run any commands."
+_DETAIL_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{20,}|"
+    r"sk-[A-Za-z0-9_\-]{20,}|AIza[A-Za-z0-9_\-]{35}|(?i:Bearer\s+[A-Za-z0-9._\-+/=]{12,}))"
+)
+_DETAIL_SECRET_ASSIGN_RE = re.compile(
+    r"(?i:(?:password|secret|api[_-]?key|token|authorization)\s*[=:]\s*\S+)"
+)
 
 
 def now_utc() -> datetime:
@@ -883,6 +895,17 @@ def _auth_error_snippet(cp: subprocess.CompletedProcess[str], max_chars: int = 8
     return text if len(text) <= max_chars else text[:max_chars].rstrip() + "…"
 
 
+def _harness_login_hint(harness: dict[str, Any]) -> str:
+    hid = str(harness.get("id") or "?")
+    bin_name = str(harness.get("bin") or hid)
+    return str(harness.get("login_hint") or HARNESS_LOGIN_HINTS.get(hid) or f"{bin_name} login")
+
+
+def _redact_auth_detail(text: str) -> str:
+    text = _DETAIL_TOKEN_RE.sub("[REDACTED]", text or "")
+    return _DETAIL_SECRET_ASSIGN_RE.sub("[REDACTED]", text)
+
+
 def harness_auth_email_content(harness: dict[str, Any], *, exit_code: int, error_text: str,
                                context: str, cooldown_until: datetime,
                                reminder_hours: float, is_reminder: bool,
@@ -891,7 +914,7 @@ def harness_auth_email_content(harness: dict[str, Any], *, exit_code: int, error
     hid = str(harness.get("id") or "?")
     label = str(harness.get("label") or _HARNESS_LABELS.get(hid, hid))
     bin_name = str(harness.get("bin") or hid)
-    hint = str(harness.get("login_hint") or HARNESS_LOGIN_HINTS.get(hid) or f"{bin_name} login")
+    hint = _harness_login_hint(harness)
     host = socket.gethostname()
     when = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     tag = " (reminder)" if is_reminder else ""
@@ -1045,6 +1068,244 @@ def clear_harness_auth_cli(target: str, harnesses_path: Path) -> int:
     else:
         print(f"nothing to clear for: {', '.join(targets)} ({harnesses_path})")
     return 0
+
+
+def resolve_harness_auth_status_path(cli_path: Path | str | None = None) -> Path:
+    if cli_path is not None:
+        return Path(cli_path)
+    env = os.environ.get("OVERSEER_HARNESS_AUTH_PATH", "").strip()
+    return Path(env) if env else DEFAULT_HARNESS_AUTH_STATUS_PATH
+
+
+def save_harness_auth_status(path: Path, report: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_json(path, report)
+
+
+def _call_harness_probe(runner: Callable[..., subprocess.CompletedProcess[str]],
+                        probe_dir: Path, timeout_s: int) -> subprocess.CompletedProcess[str]:
+    try:
+        params = inspect.signature(runner).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs: dict[str, Any] = {}
+    if "pointer_tail" in params:
+        kwargs["pointer_tail"] = _AUTH_PROBE_POINTER_TAIL
+    if "timeout" in params:
+        kwargs["timeout"] = timeout_s
+    return runner(probe_dir, _AUTH_PROBE_PROMPT, **kwargs)
+
+
+def probe_harness_auth(harness: dict[str, Any], probe_dir: Path, *,
+                       runners: dict[str, Any] | None = None,
+                       timeout_s: int = DEFAULT_AUTH_PROBE_TIMEOUT) -> dict[str, Any]:
+    """Probe a single configured harness to check whether it is logged in."""
+    runner_map = runners or RUNNERS
+    hid = str(harness.get("id") or "?")
+    label = str(harness.get("label") or _HARNESS_LABELS.get(hid, hid))
+    bin_name = str(harness.get("bin") or hid)
+    hint = _harness_login_hint(harness)
+    base: dict[str, Any] = {
+        "id": hid,
+        "label": label,
+        "bin": bin_name,
+        "bin_path": None,
+        "model": _model_label(hid),
+        "status": "error",
+        "needs_login": False,
+        "ok": False,
+        "exit_code": None,
+        "duration_s": 0.0,
+        "detail": "",
+        "login_hint": hint,
+        "cooldown_until": harness.get("cooldown_until"),
+        "auth_needed_since": harness.get("auth_needed_since"),
+    }
+    runner = runner_map.get(hid)
+    if runner is None:
+        base["status"] = "unknown"
+        base["detail"] = f"unknown harness id {hid!r}"
+        return base
+    bin_path = shutil.which(bin_name)
+    if not bin_path:
+        base["status"] = "missing"
+        base["detail"] = f"{bin_name} not on PATH"
+        return base
+    base["bin_path"] = bin_path
+
+    t0 = time.monotonic()
+    try:
+        with usage_context(None, None, "auth_check"):
+            cp = _call_harness_probe(runner, probe_dir, timeout_s)
+    except subprocess.TimeoutExpired:
+        base["duration_s"] = round(time.monotonic() - t0, 2)
+        base["status"] = "timeout"
+        base["detail"] = f"timed out after {timeout_s}s"
+        return base
+    except FileNotFoundError:
+        base["duration_s"] = round(time.monotonic() - t0, 2)
+        base["status"] = "missing"
+        base["detail"] = f"{bin_name} not found"
+        return base
+    except OSError as e:
+        base["duration_s"] = round(time.monotonic() - t0, 2)
+        base["status"] = "error"
+        base["detail"] = _redact_auth_detail(_one_line(str(e), 200))
+        return base
+
+    base["duration_s"] = round(time.monotonic() - t0, 2)
+    base["exit_code"] = cp.returncode
+    out = (cp.stdout or "").strip()
+    if looks_like_auth_error(cp):
+        base["status"] = "needs_login"
+        base["needs_login"] = True
+        base["detail"] = _redact_auth_detail(_one_line(_auth_error_snippet(cp), 300))
+    elif looks_like_quota(cp):
+        base["status"] = "quota"
+        base["detail"] = _redact_auth_detail(_one_line(_auth_error_snippet(cp), 300))
+    elif cp.returncode != 0:
+        base["status"] = "error"
+        base["detail"] = _redact_auth_detail(_one_line(_auth_error_snippet(cp), 300))
+    elif not out:
+        base["status"] = "error"
+        base["detail"] = "empty output (exit 0)"
+    else:
+        base["status"] = "ok"
+        base["ok"] = True
+        base["detail"] = _redact_auth_detail(_one_line(out, 120))
+    return base
+
+
+def scan_harnesses_auth(harnesses_path: Path, *, output_path: Path | str | None = None,
+                        runners: dict[str, Any] | None = None,
+                        timeout_s: int = DEFAULT_AUTH_PROBE_TIMEOUT,
+                        tiers_cfg: dict[str, Any] | None = None,
+                        now: datetime | None = None,
+                        persist: bool = True) -> dict[str, Any]:
+    """Scan all harnesses in harnesses.json and optionally persist the JSON status report."""
+    data = load_json(harnesses_path)
+    entries = [h for h in (data.get("harnesses") or []) if isinstance(h, dict)]
+
+    prev_tier = _ACTIVE_TIER
+    prev_models = dict(_ACTIVE_MODELS)
+    cfg = tiers_cfg if tiers_cfg is not None else load_tiers()
+    probe_tier = "everyday" if (cfg and isinstance(cfg.get("tiers"), dict) and "everyday" in cfg["tiers"]) else None
+    results: list[dict[str, Any]] = []
+    try:
+        if probe_tier:
+            set_active_tier(cfg, probe_tier)
+        with tempfile.TemporaryDirectory(prefix="ovs-auth-probe-") as tmpdir:
+            probe_dir = Path(tmpdir)
+            for h in entries:
+                results.append(probe_harness_auth(h, probe_dir, runners=runners, timeout_s=timeout_s))
+    finally:
+        _ACTIVE_MODELS.clear()
+        _ACTIVE_MODELS.update(prev_models)
+        globals()["_ACTIVE_TIER"] = prev_tier
+
+    ts = now or now_utc()
+    counts = {k: 0 for k in ("ok", "needs_login", "quota", "missing", "timeout", "error", "unknown")}
+    for r in results:
+        st = r["status"]
+        counts[st] = counts.get(st, 0) + 1
+    counts["total"] = len(results)
+
+    needs_login_ids = [r["id"] for r in results if r["needs_login"]]
+    ok_ids = [r["id"] for r in results if r["ok"]]
+    unavailable_ids = [r["id"] for r in results if not r["ok"]]
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "checked_at": ts.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "checked_at_local": ts.astimezone().isoformat(timespec="seconds"),
+        "harnesses_config": str(harnesses_path),
+        "probe_tier": probe_tier or "default",
+        "probe_timeout_s": int(timeout_s),
+        "exit_code": 1 if needs_login_ids else 0,
+        "needs_login": bool(needs_login_ids),
+        "needs_login_ids": needs_login_ids,
+        "ok_ids": ok_ids,
+        "unavailable_ids": unavailable_ids,
+        "counts": counts,
+        "harnesses": results,
+        "persisted_to": None,
+    }
+
+    skip_default_test_write = (
+        "PYTEST_CURRENT_TEST" in os.environ
+        and output_path is None
+        and not os.environ.get("OVERSEER_HARNESS_AUTH_PATH", "").strip()
+    )
+    if persist and not skip_default_test_write:
+        dest = resolve_harness_auth_status_path(output_path)
+        report["persisted_to"] = str(dest)
+        save_harness_auth_status(dest, report)
+    return report
+
+
+def format_harness_auth_report(report: dict[str, Any]) -> str:
+    lines = [f"Harness auth scan ({report.get('checked_at_local') or report.get('checked_at')}):"]
+    badges = {
+        "ok": "OK         ",
+        "needs_login": "NEEDS LOGIN",
+        "quota": "QUOTA      ",
+        "missing": "MISSING    ",
+        "timeout": "TIMEOUT    ",
+        "error": "ERROR      ",
+        "unknown": "UNKNOWN    ",
+    }
+    rows = report.get("harnesses") or []
+    id_w = max((len(str(r.get("id") or "")) for r in rows), default=8)
+    for r in rows:
+        st = r.get("status", "error")
+        badge = badges.get(st, st.upper().ljust(11))
+        hid = str(r.get("id") or "?")
+        model = str(r.get("model") or "-")
+        dur = f"{r.get('duration_s', 0.0):.1f}s"
+        extra = ""
+        if st == "needs_login":
+            extra = f"run: {r.get('login_hint')}"
+            if r.get("detail"):
+                extra += f"  ({r['detail']})"
+        elif st == "ok":
+            extra = f"logged in ({dur})"
+            if r.get("auth_needed_since"):
+                extra += f" [note: stored auth alert in harnesses.json; clear with --clear-harness-auth {hid}]"
+        else:
+            extra = str(r.get("detail") or st)
+        lines.append(f"  {badge}  {hid:<{id_w}}  model={model}  {extra}")
+
+    c = report.get("counts") or {}
+    lines.append(
+        f"Summary: {c.get('ok', 0)}/{c.get('total', len(rows))} ok, "
+        f"{c.get('needs_login', 0)} need login, {c.get('quota', 0)} quota, "
+        f"{c.get('missing', 0)} missing, {c.get('timeout', 0) + c.get('error', 0) + c.get('unknown', 0)} other"
+    )
+    if report.get("needs_login_ids"):
+        hints = [f"{r['id']}: {r['login_hint']}" for r in rows if r.get("needs_login")]
+        lines.append("Needs login: " + "; ".join(hints))
+    else:
+        lines.append("Needs login: none")
+    if report.get("persisted_to"):
+        lines.append(f"Persisted: {report['persisted_to']}")
+    return "\n".join(lines)
+
+
+def check_harness_auth_cli(harnesses_path: Path, *, output_path: Path | str | None = None,
+                           json_stdout: bool = False,
+                           timeout_s: int = DEFAULT_AUTH_PROBE_TIMEOUT) -> int:
+    if timeout_s < 1:
+        print("error: --probe-timeout must be >= 1", file=sys.stderr)
+        return 2
+    try:
+        report = scan_harnesses_auth(harnesses_path, output_path=output_path, timeout_s=timeout_s)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"error: could not read {harnesses_path}: {e}", file=sys.stderr)
+        return 2
+    if json_stdout:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_harness_auth_report(report))
+    return int(report["exit_code"])
 
 
 # --- Pre-check: eligible harnesses before any worktree/prompt/harness work -----
@@ -1433,7 +1694,7 @@ def _write_prompt_file(repo_path: Path, prompt: str) -> Path:
     return path
 
 
-def run_claude(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[str]:
+def run_claude(repo_path: Path, prompt: str, *, timeout: int = 900) -> subprocess.CompletedProcess[str]:
     # Read-only tools; prompt via stdin so large diffs do not blow argv.
     return run(
         [
@@ -1443,11 +1704,11 @@ def run_claude(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[str]
         ],
         cwd=repo_path,
         input_text=prompt,
-        timeout=900,
+        timeout=timeout,
     )
 
 
-def run_cursor(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[str]:
+def run_cursor(repo_path: Path, prompt: str, *, timeout: int = 900) -> subprocess.CompletedProcess[str]:
     # Prompt via stdin (agent accepts initial prompt on stdin with -p).
     return run(
         [
@@ -1459,7 +1720,7 @@ def run_cursor(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[str]
         ],
         cwd=repo_path,
         input_text=prompt,
-        timeout=900,
+        timeout=timeout,
     )
 
 
@@ -1472,7 +1733,8 @@ MUSE_EFFORT = "high"
 CLAUDE_EFFORT = "high"
 
 
-def run_muse(repo_path: Path, prompt: str, pointer_tail: str | None = None) -> subprocess.CompletedProcess[str]:
+def run_muse(repo_path: Path, prompt: str, pointer_tail: str | None = None,
+             *, timeout: int = 900) -> subprocess.CompletedProcess[str]:
     # Muse requires a positional prompt and does not read stdin; use a short
     # pointer to a prompt file (avoids E2BIG on large PR diffs).
     prompt_path = _write_prompt_file(repo_path, prompt)
@@ -1498,7 +1760,7 @@ def run_muse(repo_path: Path, prompt: str, pointer_tail: str | None = None) -> s
                 pointer,
             ],
             cwd=repo_path,
-            timeout=900,
+            timeout=timeout,
         )
     finally:
         try:
@@ -1586,8 +1848,8 @@ def _agy_normalize(cp: subprocess.CompletedProcess[str]) -> subprocess.Completed
     return cp
 
 
-def run_antigravity(repo_path: Path, prompt: str, pointer_tail: str | None = None
-                    ) -> subprocess.CompletedProcess[str]:
+def run_antigravity(repo_path: Path, prompt: str, pointer_tail: str | None = None,
+                    *, timeout: int = 900) -> subprocess.CompletedProcess[str]:
     prompt_path = _write_prompt_file(repo_path, prompt)
     pointer = (
         f"Read the file at {prompt_path} and follow its instructions exactly. "
@@ -1596,6 +1858,8 @@ def run_antigravity(repo_path: Path, prompt: str, pointer_tail: str | None = Non
            "Do not edit files. Print only the review body ending with VERDICT: APPROVE or VERDICT: REQUEST_CHANGES.")
         + AGY_READONLY_RULE
     )
+    print_timeout = (ANTIGRAVITY_PRINT_TIMEOUT if timeout >= 900
+                     else f"{max(1, timeout - 5 if timeout > 5 else timeout)}s")
     try:
         return _agy_normalize(run(
             ["agy", "-p", pointer,
@@ -1603,9 +1867,9 @@ def run_antigravity(repo_path: Path, prompt: str, pointer_tail: str | None = Non
              "--model", _tier_model("antigravity", ANTIGRAVITY_MODEL),
              "--mode", "plan", "--sandbox",
              "--settings", ANTIGRAVITY_REVIEW_SETTINGS,
-             "--print-timeout", ANTIGRAVITY_PRINT_TIMEOUT,
+             "--print-timeout", print_timeout,
              "--output-format", "json"],
-            cwd=repo_path, input_text="", timeout=900,
+            cwd=repo_path, input_text="", timeout=timeout,
         ))
     finally:
         try:
@@ -4515,6 +4779,18 @@ def main() -> int:
     parser.add_argument("--clear-harness-auth", metavar="HARNESS_ID", default=None,
                         help="Clear stored login-alert state and cooldown for HARNESS_ID (or 'all') in "
                              "harnesses.json after logging back in (no lock, no reviews)")
+    parser.add_argument("--check-harness-auth", "--scan-harnesses", action="store_true",
+                        dest="check_harness_auth",
+                        help="Probe every configured harness in harnesses.json with a minimal prompt, report "
+                             "which need login, and persist JSON status to logs/harness-auth.json (no lock, "
+                             "no reviews; exit 1 if any harness needs login)")
+    parser.add_argument("--json", action="store_true",
+                        help="With --check-harness-auth: print the JSON status report to stdout")
+    parser.add_argument("--output", type=Path, default=None, metavar="PATH",
+                        help=f"With --check-harness-auth: write JSON status to PATH (default: "
+                             f"{DEFAULT_HARNESS_AUTH_STATUS_PATH.relative_to(ROOT)} or OVERSEER_HARNESS_AUTH_PATH)")
+    parser.add_argument("--probe-timeout", type=int, default=DEFAULT_AUTH_PROBE_TIMEOUT, metavar="SECONDS",
+                        help=f"With --check-harness-auth: per-harness timeout in seconds (default {DEFAULT_AUTH_PROBE_TIMEOUT})")
     dep.add_argument("--dependabot", action="store_true",
                      help="Triage open Dependabot PRs in all repos.json repos instead of the normal review loop. "
                           "DRY-RUN by default (harness runs, nothing posted/merged); add --live to merge/comment")
@@ -4548,7 +4824,7 @@ def main() -> int:
         if (args.repo and args.repo.lower() != u_repo.lower()) or (args.pr is not None and args.pr != u_num):
             parser.error(f"--repo/--pr conflict with the PR URL ({u_repo}#{u_num})")
         for flag in ("dependabot", "test_refactor", "sync_labels", "address_feedback", "release_human_review",
-                     "test_email", "clear_harness_auth"):
+                     "test_email", "clear_harness_auth", "check_harness_auth"):
             if getattr(args, flag):
                 parser.error(f"a PR URL can't be combined with --{flag.replace('_', '-')}")
         args.repo, args.pr, args.force = u_repo, u_num, True
@@ -4557,6 +4833,13 @@ def main() -> int:
         return test_email_cli()
     if args.clear_harness_auth:
         return clear_harness_auth_cli(args.clear_harness_auth, args.harnesses_config or HARNESSES_PATH)
+    if args.check_harness_auth:
+        return check_harness_auth_cli(
+            args.harnesses_config or HARNESSES_PATH,
+            output_path=args.output,
+            json_stdout=args.json,
+            timeout_s=args.probe_timeout,
+        )
     if args.release_human_review:
         if not args.repo or args.pr is None:
             parser.error("--release-human-review needs --repo OWNER/NAME and --pr N")

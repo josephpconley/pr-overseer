@@ -571,6 +571,18 @@ After logging back in, you can either wait for the short cooldown to expire or c
 python3 review.py --clear-harness-auth muse   # or 'all'
 ```
 
+To proactively scan **every** harness configured in `harnesses.json` (ignoring `cooldown_until`) and persist a JSON status report for a monitoring process:
+
+```bash
+python3 review.py --check-harness-auth                    # human-readable report + writes logs/harness-auth.json
+python3 review.py --check-harness-auth --json             # JSON to stdout + writes logs/harness-auth.json
+python3 review.py --check-harness-auth --output /tmp/h.json --probe-timeout 30
+```
+
+- Probes run with a minimal read-only `"Reply with exactly OK"` prompt using the `everyday` tier models in a throwaway temp directory (no `.overseer.lock`, no `repos.json` or `gh` calls, and `harnesses.json` is not modified).
+- Persists atomically to `logs/harness-auth.json` (override with `--output` or `OVERSEER_HARNESS_AUTH_PATH`), including `checked_at`, `needs_login`, `needs_login_ids`, `ok_ids`, `counts`, and per-harness `status` (`ok` | `needs_login` | `quota` | `missing` | `timeout` | `error` | `unknown`), `login_hint`, `model`, and redacted `detail`.
+- Exit codes: `0` when no harness reported `needs_login`, `1` when one or more harnesses need login, `2` on invalid config/arguments.
+
 Tests: `python3 test_harness_auth_alert.py`.
 
 ## Usage log and weekly stats (added 2026-12-07)

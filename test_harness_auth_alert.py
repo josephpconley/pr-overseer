@@ -460,5 +460,159 @@ class FailoverIntegration(unittest.TestCase):
             self.assertNotIn(k, agy_h)
 
 
+class ScanHarnessesAuth(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ovs-scan-auth-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.hpath = self.tmp / "harnesses.json"
+        self.out_path = self.tmp / "logs" / "harness-auth.json"
+        self.hpath.write_text(json.dumps({
+            "default_cooldown_minutes": 15,
+            "harnesses": [
+                {"id": "muse", "label": "Muse", "bin": "muse",
+                 "cooldown_until": "2099-01-01T00:00:00Z", "auth_needed_since": "2026-12-01T00:00:00Z"},
+                {"id": "cursor", "label": "Cursor Agent CLI", "bin": "agent", "cooldown_until": None},
+                {"id": "antigravity", "label": "Antigravity", "bin": "agy", "cooldown_until": None,
+                 "login_hint": "custom-agy-login"},
+                {"id": "claude", "label": "Claude Code", "bin": "claude", "cooldown_until": None},
+            ],
+        }, indent=2) + "\n", encoding="utf-8")
+
+    def test_all_logged_in_persists_report_and_returns_zero(self):
+        tiers_cfg = {
+            "enabled": True,
+            "tiers": {
+                "everyday": {"muse": "muse-spark-1.3", "cursor": "grok-4.7-medium",
+                             "antigravity": "gemini-4-hydrogen-medium", "claude": "claude-sonnet-5-5"},
+                "deep": {"muse": "muse-wonder-1.0"},
+            },
+        }
+        rv.set_active_tier(tiers_cfg, "deep")
+        before_json = self.hpath.read_text(encoding="utf-8")
+        runners = {hid: (lambda wt, p: cp(0, "OK\n", "")) for hid in ("muse", "cursor", "antigravity", "claude")}
+        with mock.patch.object(rv, "RUNNERS", runners), \
+             mock.patch.object(rv.shutil, "which", return_value="/usr/bin/fake"):
+            report = rv.scan_harnesses_auth(
+                self.hpath, output_path=self.out_path, tiers_cfg=tiers_cfg, timeout_s=30,
+                now=datetime(2026, 12, 7, 19, 10, 0, tzinfo=timezone.utc),
+            )
+
+        self.assertEqual(report["exit_code"], 0)
+        self.assertFalse(report["needs_login"])
+        self.assertEqual(report["needs_login_ids"], [])
+        self.assertEqual(report["ok_ids"], ["muse", "cursor", "antigravity", "claude"])
+        self.assertEqual(report["counts"]["ok"], 4)
+        self.assertEqual(report["probe_tier"], "everyday")
+        self.assertEqual(report["persisted_to"], str(self.out_path))
+        self.assertTrue(self.out_path.is_file())
+        persisted = json.loads(self.out_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["ok_ids"], ["muse", "cursor", "antigravity", "claude"])
+        self.assertEqual(persisted["harnesses"][0]["model"], "muse-spark-1.3")
+        # harnesses.json was not mutated, and active tier was restored
+        self.assertEqual(self.hpath.read_text(encoding="utf-8"), before_json)
+        self.assertEqual(rv._ACTIVE_TIER, "deep")
+        self.assertEqual(rv._ACTIVE_MODELS.get("muse"), "muse-wonder-1.0")
+        rv.set_active_tier(None, None)
+
+    def test_mixed_statuses_detects_needs_login_quota_missing_timeout_and_redacts_tokens(self):
+        self.hpath.write_text(json.dumps({
+            "harnesses": [
+                {"id": "muse", "label": "Muse", "bin": "muse", "cooldown_until": "2099-01-01T00:00:00Z"},
+                {"id": "cursor", "label": "Cursor", "bin": "agent", "cooldown_until": None},
+                {"id": "antigravity", "label": "Antigravity", "bin": "agy", "cooldown_until": None,
+                 "login_hint": "agy-reauth"},
+                {"id": "claude", "label": "Claude", "bin": "claude", "cooldown_until": None},
+                {"id": "bogus", "label": "Bogus", "bin": "bogus", "cooldown_until": None},
+            ],
+        }, indent=2) + "\n", encoding="utf-8")
+
+        def muse_r(wt, p):
+            return cp(1, "", "Error: HTTP 402 billing quota exhausted")
+
+        def agy_r(wt, p):
+            return cp(1, "", "Authorization: Bearer supersecret_token_1234567890 UNAUTHENTICATED")
+
+        def claude_r(wt, p):
+            raise subprocess.TimeoutExpired(["claude"], 30)
+
+        runners = {"muse": muse_r, "cursor": (lambda wt, p: cp(0, "OK", "")),
+                   "antigravity": agy_r, "claude": claude_r}
+        which_map = {"muse": "/usr/bin/muse", "agent": None, "agy": "/usr/bin/agy", "claude": "/usr/bin/claude"}
+
+        with mock.patch.object(rv, "RUNNERS", runners), \
+             mock.patch.object(rv.shutil, "which", side_effect=lambda b: which_map.get(b)):
+            report = rv.scan_harnesses_auth(self.hpath, output_path=self.out_path, tiers_cfg={})
+
+        self.assertEqual(report["exit_code"], 1)
+        self.assertTrue(report["needs_login"])
+        self.assertEqual(report["needs_login_ids"], ["antigravity"])
+        self.assertEqual(report["counts"], {
+            "total": 5, "ok": 0, "needs_login": 1, "quota": 1, "missing": 1,
+            "timeout": 1, "error": 0, "unknown": 1,
+        })
+        by_id = {h["id"]: h for h in report["harnesses"]}
+        self.assertEqual(by_id["muse"]["status"], "quota")
+        self.assertEqual(by_id["cursor"]["status"], "missing")
+        self.assertEqual(by_id["antigravity"]["status"], "needs_login")
+        self.assertEqual(by_id["antigravity"]["login_hint"], "agy-reauth")
+        self.assertNotIn("supersecret_token_1234567890", by_id["antigravity"]["detail"])
+        self.assertIn("[REDACTED]", by_id["antigravity"]["detail"])
+        self.assertEqual(by_id["claude"]["status"], "timeout")
+        self.assertEqual(by_id["bogus"]["status"], "unknown")
+
+        rendered = rv.format_harness_auth_report(report)
+        self.assertIn("NEEDS LOGIN", rendered)
+        self.assertIn("agy-reauth", rendered)
+        self.assertIn(str(self.out_path), rendered)
+
+    def test_probe_forwards_timeout_and_pointer_tail_to_real_runners(self):
+        seen: list[tuple[list[str], int]] = []
+
+        def fake_run(cmd, *, cwd=None, input_text=None, timeout=900):
+            seen.append((cmd, timeout))
+            return cp(0, "OK\n", "")
+
+        with mock.patch.object(rv, "run", side_effect=fake_run), \
+             mock.patch.object(rv.shutil, "which", return_value="/usr/bin/fake"):
+            report = rv.scan_harnesses_auth(self.hpath, output_path=self.out_path, timeout_s=25, tiers_cfg={})
+
+        self.assertEqual(report["exit_code"], 0)
+        self.assertEqual(len(seen), 4)
+        for cmd, tout in seen:
+            self.assertEqual(tout, 25)
+            if cmd[0] == "agy":
+                idx = cmd.index("--print-timeout")
+                self.assertEqual(cmd[idx + 1], "20s")
+
+    def test_cli_json_and_env_override_and_error_cases(self):
+        env_out = self.tmp / "from-env" / "status.json"
+        runners = {
+            "muse": (lambda wt, p: cp(0, "Not logged in · Please run /login", "")),
+            "cursor": (lambda wt, p: cp(0, "OK", "")),
+            "antigravity": (lambda wt, p: cp(0, "OK", "")),
+            "claude": (lambda wt, p: cp(0, "OK", "")),
+        }
+        buf = io.StringIO()
+        with mock.patch.dict("os.environ", {"OVERSEER_HARNESS_AUTH_PATH": str(env_out)}), \
+             mock.patch.object(rv, "RUNNERS", runners), \
+             mock.patch.object(rv.shutil, "which", return_value="/usr/bin/fake"), \
+             mock.patch.object(rv, "load_tiers", return_value=None), \
+             mock.patch.object(rv.sys, "argv", ["review.py", "--check-harness-auth",
+                                                 "--harnesses-config", str(self.hpath), "--json"]), \
+             redirect_stdout(buf), redirect_stderr(buf):
+            rc = rv.main()
+
+        self.assertEqual(rc, 1)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["needs_login_ids"], ["muse"])
+        self.assertEqual(parsed["persisted_to"], str(env_out))
+        self.assertTrue(env_out.is_file())
+
+        # Missing harnesses.json and invalid timeout return exit 2
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(rv.check_harness_auth_cli(self.tmp / "missing.json", output_path=self.out_path), 2)
+            self.assertEqual(rv.check_harness_auth_cli(self.hpath, output_path=self.out_path, timeout_s=0), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
