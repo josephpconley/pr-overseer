@@ -1756,6 +1756,7 @@ def process_repo(entry: dict[str, Any], cfg: dict[str, Any], *, mode: str, harne
             rec["result"] = f"failed: git push ({rv._one_line(ps.stderr, 300)})"
             _p(f"  ! {rec['result']}", err=True)
             return rec
+        summary = rv.rewrite_local_links(summary, repo, new_sha, [wt, repo_path])
         bf = outdir / "pr-body.md"
         bf.write_text(rv.scrub_pr_body(pr_body(repo, branch, base_sha, cands, decisions, metrics, before, after, ci,
                                                hid, model, summary, uniq)), encoding="utf-8")

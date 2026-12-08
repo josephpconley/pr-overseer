@@ -113,13 +113,13 @@ class FixDependabotOne(unittest.TestCase):
 
 
 class SummaryLinks(unittest.TestCase):
-    def test_local_links_stripped(self):
-        import re
+    def test_local_links_become_github_links(self):
+        # fix-commit summaries now convert local/worktree links to GitHub blob URLs (was: stripped to the label)
         src = "fixed [sentry.ts](/home/u/wt/PR-1/frontend/lib/sentry.ts:29) and [docs](https://x.y/z)"
-        out = re.sub(r"\[([^\]]+)\]\((?:/|file:)[^)]*\)", r"\1", src)
-        self.assertEqual(out, "fixed sentry.ts and [docs](https://x.y/z)")
-        self.assertIn('summary = re.sub(r"\\[([^\\]]+)\\]\\((?:/|file:)[^)]*\\)", r"\\1", summary)',
-                      Path(rv.__file__).read_text())
+        out = rv.rewrite_local_links(src, "o/r", "abc123", [Path("/home/u/wt/PR-1")])
+        self.assertEqual(out, "fixed [sentry.ts](https://github.com/o/r/blob/abc123/frontend/lib/sentry.ts#L29) "
+                              "and [docs](https://x.y/z)")
+        self.assertIn("summary = rewrite_local_links(summary, repo, base_sha,", Path(rv.__file__).read_text())
 
 
 class Cli(unittest.TestCase):
