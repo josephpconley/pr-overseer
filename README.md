@@ -10,7 +10,7 @@
 | Review mirrors | `~/workspace/ai/pr-overseer/reviews/<owner>__<repo>/PR-<N>.md` (Dependabot triage: `DEPENDABOT-PR-<N>.md`) |
 | Logs | `~/workspace/ai/pr-overseer/logs/` — cron output in `logs/cron.log`; tick health in `logs/health.json`; per-run logs via `--log logs/<name>.log` |
 | Usage log + weekly stats | `logs/reviews.jsonl` (one line per harness attempt, written by `review.py`) and `stats.py` (see "Usage log and weekly stats" below) |
-| Cron | `crontab -e` (weekdays every 15 min 5am–9pm, plus 10pm) |
+| Cron | `crontab -e` (weekdays every 15 min 5am–9pm, plus 10pm; comment trigger every 2 min, see "Comment trigger") |
 | Weekly test-suite refactor | `testrefactor.py` via `pr-overseer-review --test-refactor` (cron Sunday 9pm `test-refactor-run.sh`, log `logs/test-refactor.log`; see "Weekly test-suite review" below) |
 
 Run: `pr-overseer-review` (or `cd ~/workspace/ai/pr-overseer && ./review.py`); `--dry-run` to list only. Dependabot: `pr-overseer-review --dependabot` (dry-run unless `--live`).
@@ -320,6 +320,38 @@ anything else: a normal review, never a merge). Labels are set as usual.
 Unchanged: harness order, cooldown failover and the "never review with the model that made the latest commit" rule still apply
 (so a URL run can still end with `no harness available`). A URL can't be combined with `--dependabot`, `--test-refactor`,
 `--sync-labels`, `--address-feedback` or `--release-human-review`.
+
+## Comment trigger: `/overseer review` on a PR (added 2026-12-10)
+
+Comment `/overseer review` on any open PR in a `repos.json` repo, at the start of a line. Within about 2 minutes the overseer
+runs a fresh review of that PR, the same as `pr-overseer-review <PR URL>` (see "Review one specific PR by URL", including the
+repo's `review_mode` merge policy). Progress shows as reactions on your comment: 👀 when picked up, then 🚀 on success
+or 😕 on failure (or when the PR is closed/merged).
+
+- **Cron:** `*/2 * * * * /home/jconley/pr-overseer/comment-trigger-run.sh`, every day. It has its own lock
+  (`.comment-trigger.lock`), so a long review makes later ticks skip rather than pile up. The review itself waits up
+  to 20 min for the main overseer lock. Output goes to `logs/cron.log` only when a tick did something.
+- **How it finds comments:** `GET /repos/R/issues/comments?since=<last tick − 2 min>` per repo (PR conversation
+  comments only; inline review comments and review bodies don't trigger). Search isn't used: it tokenizes `/overseer`,
+  lags new comments and is capped at 30 req/min. About 20 repos × 30 ticks/h ≈ 600 core API calls/h.
+- **Who can trigger:** `github_login`, plus authors whose `author_association` is OWNER, MEMBER or COLLABORATOR.
+  Bots never trigger. Untrusted triggers are ignored and noted in the log.
+- **Dedupe:** handled comment ids are kept in `logs/comment-triggers.json` for 7 days. Comments older than 1 day never
+  trigger, so editing an old comment doesn't re-run a review. Several triggers on one PR in a tick run one review.
+  A comment is marked handled *before* the review runs: to retry, post a new comment.
+- **Why not `@overseer`:** `overseer` is a real, unrelated GitHub user, so every trigger would notify them.
+  A self-mention also doesn't notify you.
+
+Optional config in `repos.json` (defaults shown); a per-repo `"comment_trigger": false` opts that repo out, and a
+top-level `"comment_trigger": false` turns the feature off:
+
+```json
+"comment_trigger": {"phrase": "/overseer review",
+                    "allowed_associations": ["OWNER", "MEMBER", "COLLABORATOR"], "allowed_logins": []}
+```
+
+Manual: `python3 comment_triggers.py --dry-run` lists pending triggers without reacting, reviewing or writing state.
+Tests: `python3 test_comment_triggers.py`.
 
 ## PR state labels (added 2026-11-18)
 
