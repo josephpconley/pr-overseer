@@ -1674,14 +1674,23 @@ _MD_LINK_RE = re.compile(
     r"(?:<(?P<at>[^<>\n]*)>|(?P<bt>(?:\\.|[^\s()])+))"
     r"(?P<title>[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'))?[ \t]*\)"
 )
-_AUTOLINK_RE = re.compile(r"<(?P<t>(?:file://)?/(?:home|Users|tmp|var|private)/[^<>\s]+)>")
-_HREF_RE = re.compile(r"""(?P<pre>\bhref\s*=\s*)(?P<q>["'])(?P<t>[^"'\n]*)(?P=q)""", re.I)
+_LOCAL_ABS_PREFIX = r"(?:home|Users|tmp|var|private|mnt|media|root|opt|srv)"
+_AUTOLINK_RE = re.compile(rf"<(?P<t>(?:file://)?/{_LOCAL_ABS_PREFIX}/[^<>\s]+)>")
+_HREF_RE = re.compile(
+    r"""(?P<pre>\bhref\s*=\s*)(?:(?P<q>["'])(?P<t>[^"'\n]*)(?P=q)|(?P<uq>[^\s"'=<>`]+))""",
+    re.I,
+)
 _REFDEF_RE = re.compile(r"^(?P<pre>[ ]{0,3}\[(?P<label>[^\]\n]+)\]:[ \t]*)(?P<dest><[^>\n]+>|\S+)(?P<rest>.*)$", re.M)
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 _FILE_SCHEME_RE = re.compile(r"^file:(?://(?:localhost)?)?", re.I)
 _ANCHOR_RE = re.compile(r"(?:#L(?P<a>\d+)(?:-L?(?P<b>\d+))?|:(?P<c>\d+)(?:[-:](?P<d>\d+))?)$", re.I)
-_PATH_LINE_RE = re.compile(r"^[\w.\-/]+:\d+(?:[-:]\d+)?$")
-_LOCAL_ABS_RE = re.compile(r"^/(?:home|Users|tmp|var|private|mnt|media|root|opt|srv)/")
+# `CLAUDE.md:3` / `src/a.py:12` are paths. URI schemes such as `tel:5551234` are not.
+_PATH_LINE_RE = re.compile(
+    r"^(?!(?:https?|mailto|tel|sms|ftp|ftps|ssh|git|data|news|nntp|irc|magnet|ws|wss|blob|about):)"
+    r"[\w.\-/]+:\d+(?:[-:]\d+)?$",
+    re.I,
+)
+_LOCAL_ABS_RE = re.compile(rf"^/{_LOCAL_ABS_PREFIX}/")
 
 
 def github_blob_url(repo: str, ref: str | None, rel_path: str = "", lines: tuple[int, int | None] | None = None,
@@ -1746,8 +1755,9 @@ def _map_link_target(target: str, roots: list[str]) -> tuple[str, str | None, tu
             if rel == "." or rel.startswith(".."):
                 return "unmapped", None, lines, False
             return "mapped", rel, lines, False
-    # 2) some other absolute local path
-    if is_file_scheme or _LOCAL_ABS_RE.match(path) or os.path.exists(path):
+    # 2) some other absolute local path. Relative names are repo-relative even when they
+    # exist in the process cwd (cron / tests run from this checkout, where CLAUDE.md exists).
+    if is_file_scheme or _LOCAL_ABS_RE.match(path) or (os.path.isabs(path) and os.path.exists(path)):
         return "unmapped", None, lines, False
     # 3) repo-relative: src/a.py, ./src/a.py, /.github/workflows/x.yml
     rel = path[2:] if path.startswith("./") else path
@@ -1791,10 +1801,11 @@ def _map_outside_fences(text: str, fn: Callable[[str], str]) -> str:
     return "".join(out)
 
 
-def rewrite_local_links(text: str | None, repo: str, ref: str | None, roots: list[Any]) -> str:
+def rewrite_local_links(text: str | None, repo: str, ref: str | None, roots: list[Any],
+                        *, fail_open: bool = True) -> str:
     """Rewrite local / worktree / repo-relative markdown links in a review body to GitHub blob URLs at
     `ref` (the reviewed head SHA). Links to local paths outside `roots` become plain code text.
-    Never raises: on any error the original text is returned."""
+    Never raises when fail_open is True: on any error the original text is returned."""
     if not text:
         return text or ""
     try:
@@ -1834,17 +1845,22 @@ def rewrite_local_links(text: str | None, repo: str, ref: str | None, roots: lis
                 kind, rel, lines, tree = _map_link_target(dest[1:-1] if angled else dest, root_list)
                 if kind == "mapped":
                     return m.group("pre") + github_blob_url(repo, ref, rel or "", lines, tree=tree) + m.group("rest")
+                if kind == "unmapped":
+                    dead = "<#>" if angled else "#"
+                    return m.group("pre") + dead + m.group("rest")
                 return m.group(0)
 
             def href(m: re.Match[str]) -> str:
-                kind, rel, lines, tree = _map_link_target(m.group("t"), root_list)
+                target = m.group("t") if m.group("t") is not None else (m.group("uq") or "")
+                kind, rel, lines, tree = _map_link_target(target, root_list)
                 if kind == "mapped":
                     url = github_blob_url(repo, ref, rel or "", lines, tree=tree)
                 elif kind == "unmapped":
                     url = "#"   # dead local target: drop it rather than link to a local path
                 else:
                     return m.group(0)
-                return f"{m.group('pre')}{m.group('q')}{url}{m.group('q')}"
+                q = m.group("q") or ""
+                return f"{m.group('pre')}{q}{url}{q}"
 
             seg = _MD_LINK_RE.sub(md, seg)
             seg = _AUTOLINK_RE.sub(auto, seg)
@@ -1855,7 +1871,62 @@ def rewrite_local_links(text: str | None, repo: str, ref: str | None, roots: lis
         return _map_outside_fences(text, fix_segment)
     except Exception as e:  # noqa: BLE001 — link rewriting must never break a review
         print(f"    ! github-link rewrite failed ({e!r}); posting body unchanged", file=sys.stderr)
-        return text
+        if fail_open:
+            return text
+        raise
+
+
+def _local_hyperlink_target(target: str) -> bool:
+    t = (target or "").strip().replace("\\/", "/")
+    if not t:
+        return False
+    if t.lower().startswith("file:"):
+        return True
+    path, _ = _split_anchor(t)
+    return bool(_LOCAL_ABS_RE.match(path))
+
+
+def _neutralize_local_hyperlinks(text: str) -> str:
+    """Best-effort last-line strip when rewrite_local_links raises: no local hyperlink is posted."""
+
+    def fix_segment(seg: str) -> str:
+        def md(m: re.Match[str]) -> str:
+            target = m.group("at") if m.group("at") is not None else m.group("bt")
+            if not _local_hyperlink_target(target or ""):
+                return m.group(0)
+            label = (m.group("label") or "").strip() or os.path.basename((target or "").rstrip("/"))
+            return _code(label)
+
+        def auto(m: re.Match[str]) -> str:
+            if not _local_hyperlink_target(m.group("t")):
+                return m.group(0)
+            return _code(os.path.basename(m.group("t").rstrip("/")))
+
+        def refdef(m: re.Match[str]) -> str:
+            dest = m.group("dest")
+            angled = dest.startswith("<") and dest.endswith(">")
+            if not _local_hyperlink_target(dest[1:-1] if angled else dest):
+                return m.group(0)
+            return m.group("pre") + ("<#>" if angled else "#") + m.group("rest")
+
+        def href(m: re.Match[str]) -> str:
+            target = m.group("t") if m.group("t") is not None else (m.group("uq") or "")
+            if not _local_hyperlink_target(target):
+                return m.group(0)
+            q = m.group("q") or ""
+            return f"{m.group('pre')}{q}#{q}"
+
+        seg = _MD_LINK_RE.sub(md, seg)
+        seg = _AUTOLINK_RE.sub(auto, seg)
+        seg = _REFDEF_RE.sub(refdef, seg)
+        seg = _HREF_RE.sub(href, seg)
+        return seg
+
+    try:
+        return _map_outside_fences(text, fix_segment)
+    except Exception:  # noqa: BLE001 — still must not post a local hyperlink
+        return re.sub(r"\]\((?:file:[^)]+|/(?:home|Users|tmp|var|private|mnt|media|root|opt|srv)/[^)]+)\)",
+                      "](#)", text, flags=re.I)
 
 
 def github_links_only(text: str | None, repo: str, ref: str | None, number: int | None = None) -> str:
@@ -1863,15 +1934,20 @@ def github_links_only(text: str | None, repo: str, ref: str | None, number: int 
     no hyperlink may point at a local path. Callers usually ran rewrite_local_links() with the real
     worktree/clone roots already (idempotent: https links are left alone); this catches any path that
     skipped it. This PR's throwaway worktree (<...>/.reviews-wt/PR-<number>) is recognised from the
-    text itself and mapped to blob URLs at `ref`; any other local target becomes plain code text."""
+    text itself and mapped to blob URLs at `ref`; any other local target becomes plain code text.
+    Fail closed: a rewrite error still strips local hyperlinks rather than posting the original body."""
     if not text:
         return text or ""
     roots: list[str] = []
-    if number is not None:
-        for m in re.finditer(rf"(?:file://)?(/[^\s()<>\"'\]\[`]*?/\.reviews-wt/PR-{int(number)})(?=[/:#)\s>\"']|$)", text):
-            if m.group(1) not in roots:
-                roots.append(m.group(1))
-    return rewrite_local_links(text, repo, ref, roots)
+    pr_pat = str(int(number)) if number is not None else r"\d+"
+    for m in re.finditer(rf"(?:file://)?(/[^\s()<>\"'\]\[`]*?/\.reviews-wt/PR-{pr_pat})(?=[/:#)\s>\"']|$)", text):
+        if m.group(1) not in roots:
+            roots.append(m.group(1))
+    try:
+        return rewrite_local_links(text, repo, ref, roots, fail_open=False)
+    except Exception as e:  # noqa: BLE001 — last-line guard must not fail open
+        print(f"    ! github-link guard failed ({e!r}); stripping local hyperlinks", file=sys.stderr)
+        return _neutralize_local_hyperlinks(text)
 
 
 def link_roots(repo_path: Path | None, wt: Path | None) -> list[Path]:
@@ -4597,7 +4673,7 @@ def write_dependabot_artifact(repo: str, meta: dict[str, Any], text: str) -> Pat
 
 def dependabot_comment(verdict: str, headline: str, mentions: list[str] | None, owners_why: str,
                        rationale: str, ci: dict[str, Any], meta: dict[str, Any], harness: str | None,
-                       body: str | None, repo: str | None = None) -> str:
+                       body: str | None, *, repo: str) -> str:
     lines = [f"{DEPENDABOT_MARKER} — VERDICT: {verdict}** — {headline}", ""]
     if mentions:
         lines += [f"cc {' '.join(mentions)} — please review/resolve this dependency update "
@@ -4612,9 +4688,7 @@ def dependabot_comment(verdict: str, headline: str, mentions: list[str] | None, 
             clean = clean[:55000] + "\n\n… [truncated]"
         lines += ["", "<details><summary>Full triage</summary>", "", clean, "", "</details>"]
     out = "\n".join(lines) + "\n"
-    if repo:
-        out = github_links_only(out, repo, meta.get("headRefOid"), meta.get("number"))
-    return out
+    return github_links_only(out, repo, meta.get("headRefOid"), meta.get("number"))
 
 
 def triage_dependabot_one(entry: dict[str, Any], repo_path: Path, pr: dict[str, Any], login: str,
