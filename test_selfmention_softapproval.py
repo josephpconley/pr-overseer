@@ -219,7 +219,7 @@ class ReviewOneIntegration(base.Base):
 
     def test_flagged_own_pr_review_mode_is_soft(self):
         seen = {}
-        def submit(repo, n, verdict, body, soft_why=None):
+        def submit(repo, n, verdict, body, soft_why=None, reviewed_sha=None):
             seen.update(verdict=verdict, soft_why=soft_why); return True, "x"
         with mock.patch.object(rv, "submit_github_review", side_effect=submit):
             log = self.run_one(RISKY, mode="review", own=True)
@@ -228,7 +228,7 @@ class ReviewOneIntegration(base.Base):
 
     def test_unflagged_approve_is_formal(self):
         seen = {}
-        def submit(repo, n, verdict, body, soft_why=None):
+        def submit(repo, n, verdict, body, soft_why=None, reviewed_sha=None):
             seen.update(verdict=verdict, soft_why=soft_why); return True, "x"
         with mock.patch.object(rv, "submit_github_review", side_effect=submit):
             self.run_one(PLAIN, mode="review", own=False)

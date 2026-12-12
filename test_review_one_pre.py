@@ -68,7 +68,7 @@ class Base(unittest.TestCase):
         def post_comment(repo, n, verdict, body, reviewed_sha=None, soft_why=None):
             self.posted.append(("comment", verdict, reviewed_sha)); return True, f"COMMENT ({verdict})"
 
-        def submit(repo, n, verdict, body, soft_why=None):
+        def submit(repo, n, verdict, body, soft_why=None, reviewed_sha=None):
             self.posted.append(("review", verdict)); return True, verdict
 
         self.patches = [
