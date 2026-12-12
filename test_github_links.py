@@ -112,6 +112,21 @@ class PromptAndWiring(unittest.TestCase):
             self.assertIn(f"{BASE}/a.py#L1", f(body))
 
 
+class EdgeCases(unittest.TestCase):
+    def test_bare_file_colon_line_is_a_path_not_a_scheme(self):
+        self.assertEqual(rw("[CLAUDE.md:3](CLAUDE.md:3)"), f"[CLAUDE.md:3]({BASE}/CLAUDE.md#L3)")
+        self.assertEqual(rw("[m](mailto:a@b.c) [h](https://x.y)"), "[m](mailto:a@b.c) [h](https://x.y)")
+
+    def test_nested_brackets_in_label(self):
+        out = rw(f"[app/[[...slug]]/page.tsx:63](file://{WT}/app/%5B%5B...slug%5D%5D/page.tsx#L63)")
+        self.assertTrue(out.startswith("[app/[[...slug]]/page.tsx:63](https://github.com/"), out)
+        self.assertIn("#L63)", out)
+        self.assertNotIn(".reviews-wt", out)
+
+    def test_escaped_slashes(self):
+        self.assertEqual(rw("[a](" + WT.replace("/", "\\/") + "\\/a.py:4)"), f"[a]({BASE}/a.py#L4)")
+
+
 class FinalGuard(unittest.TestCase):
     """github_links_only(): run on every body posted to GitHub, even one that skipped rewrite_local_links."""
 

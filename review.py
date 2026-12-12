@@ -1670,7 +1670,7 @@ def describe_latest_commit(exclude: dict[str, list[str]], info: dict[str, Any]) 
 # The review / Dependabot prompts also ask the harness for GitHub blob URLs directly.
 
 _MD_LINK_RE = re.compile(
-    r"(?P<bang>!?)\[(?P<label>(?:\\.|[^\[\]\\\n])*)\]\([ \t]*"
+    r"(?P<bang>!?)\[(?P<label>(?:\\.|[^\[\]\\\n]|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])*)\]\([ \t]*"
     r"(?:<(?P<at>[^<>\n]*)>|(?P<bt>(?:\\.|[^\s()])+))"
     r"(?P<title>[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'))?[ \t]*\)"
 )
@@ -1680,6 +1680,7 @@ _REFDEF_RE = re.compile(r"^(?P<pre>[ ]{0,3}\[(?P<label>[^\]\n]+)\]:[ \t]*)(?P<de
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 _FILE_SCHEME_RE = re.compile(r"^file:(?://(?:localhost)?)?", re.I)
 _ANCHOR_RE = re.compile(r"(?:#L(?P<a>\d+)(?:-L?(?P<b>\d+))?|:(?P<c>\d+)(?:[-:](?P<d>\d+))?)$", re.I)
+_PATH_LINE_RE = re.compile(r"^[\w.\-/]+:\d+(?:[-:]\d+)?$")
 _LOCAL_ABS_RE = re.compile(r"^/(?:home|Users|tmp|var|private|mnt|media|root|opt|srv)/")
 
 
@@ -1732,7 +1733,7 @@ def _map_link_target(target: str, roots: list[str]) -> tuple[str, str | None, tu
     is_file_scheme = bool(_FILE_SCHEME_RE.match(t))
     if is_file_scheme:
         t = _FILE_SCHEME_RE.sub("", t, count=1)
-    elif _SCHEME_RE.match(t):
+    elif _SCHEME_RE.match(t) and not _PATH_LINE_RE.match(t):   # `CLAUDE.md:3` is a path, not a scheme
         return "keep", None, None, False
     t = unquote(t)
     path, lines = _split_anchor(t)
