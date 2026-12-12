@@ -1,6 +1,7 @@
 """Review feedback must link to GitHub, never to local / worktree paths."""
 import importlib.util
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -109,6 +110,57 @@ class PromptAndWiring(unittest.TestCase):
         for f in (lambda b: rv._clean_body(b), lambda b: rv.soft_approval_body(b, "why")):
             self.assertNotIn(".reviews-wt", f(body))
             self.assertIn(f"{BASE}/a.py#L1", f(body))
+
+
+class FinalGuard(unittest.TestCase):
+    """github_links_only(): run on every body posted to GitHub, even one that skipped rewrite_local_links."""
+
+    def test_this_prs_worktree_maps_without_roots(self):
+        out = rv.github_links_only(f"[a]({WT}/src/a.py:12) and <{WT}/b.py>", REPO, SHA, 7)
+        self.assertEqual(out, f"[a]({BASE}/src/a.py#L12) and <{BASE}/b.py>")
+
+    def test_other_local_paths_become_code(self):
+        out = rv.github_links_only("[a](/home/jconley/workspace/x/.reviews-wt/PR-9/a.py:3) [t](file:///tmp/x.log)",
+                                   REPO, SHA, 7)
+        self.assertNotIn("](", out)
+        self.assertNotIn("/home/", out)
+
+    def test_html_href(self):
+        out = rv.github_links_only(f'<a href="{WT}/a.py#L4">a</a> <a href="/tmp/x">x</a> <a href="https://e.com">e</a>',
+                                   REPO, SHA, 7)
+        self.assertIn(f'href="{BASE}/a.py#L4"', out)
+        self.assertIn('href="#"', out)
+        self.assertIn('href="https://e.com"', out)
+
+    def test_github_links_untouched(self):
+        body = f"[a]({BASE}/a.py#L1) see https://github.com/{REPO}/pull/7"
+        self.assertEqual(rv.github_links_only(body, REPO, SHA, 7), body)
+
+    def _posted_bodies(self, fn):
+        sent = []
+        def fake_run(cmd, **kw):
+            sent.append(cmd[cmd.index("--body") + 1] if "--body" in cmd else kw.get("input_text"))
+            return rv.subprocess.CompletedProcess(cmd, 0, "", "")
+        with unittest.mock.patch.object(rv, "run", side_effect=fake_run):
+            fn()
+        return sent
+
+    def test_every_post_path_is_guarded(self):
+        raw = f"[a]({WT}/a.py:1) [z](/tmp/z.py)\n\nVERDICT: APPROVE\n"
+        meta = {"number": 7, "headRefOid": SHA, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
+        ci = {"state": "green", "failing": [], "pending": [], "ignored": [], "ok": []}
+        sent = self._posted_bodies(lambda: (
+            rv.post_review_comment(REPO, 7, "APPROVE", raw, reviewed_sha=SHA),
+            rv.submit_github_review(REPO, 7, "APPROVE", raw, reviewed_sha=SHA),
+            rv.submit_github_review(REPO, 7, "APPROVE", raw, soft_why="big", reviewed_sha=SHA),
+            rv.gh_pr_create(REPO, base="main", head="b", title="t", body=raw),
+            rv.gh_pr_edit(REPO, 7, body=raw),
+        ))
+        sent.append(rv.dependabot_comment("HOLD", "h", None, "", "", ci, meta, None, raw, repo=REPO))
+        self.assertEqual(len(sent), 6)
+        for b in sent:
+            for bad in ("](/home", "](/tmp", ".reviews-wt", "file://"):
+                self.assertNotIn(bad, b)
 
 
 if __name__ == "__main__":

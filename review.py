@@ -395,6 +395,7 @@ def gh_pr_create(repo: str, *, base: str, head: str, title: str, body: str,
                  timeout: int = 180) -> subprocess.CompletedProcess[str]:
     """The ONLY way the overseer opens a PR: title/body are scrubbed of self-mentions first."""
     t, b = sanitize_pr_text(title, body)
+    b = github_links_only(b, repo, head)
     return run(["gh", "pr", "create", "--repo", repo, "--base", base, "--head", head,
                 "--title", t or "Update", "--body-file", "-"], input_text=b or "", timeout=timeout)
 
@@ -403,6 +404,8 @@ def gh_pr_edit(repo: str, number: int, *, title: str | None = None, body: str | 
                timeout: int = 120) -> subprocess.CompletedProcess[str]:
     """The ONLY way the overseer edits a PR title/description (scrubbed). Currently unused by the loops."""
     t, b = sanitize_pr_text(title, body)
+    if b is not None:
+        b = github_links_only(b, repo, None, number)
     cmd = ["gh", "pr", "edit", str(number), "--repo", repo]
     if t is not None:
         cmd += ["--title", t or "Update"]
@@ -1672,6 +1675,7 @@ _MD_LINK_RE = re.compile(
     r"(?P<title>[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'))?[ \t]*\)"
 )
 _AUTOLINK_RE = re.compile(r"<(?P<t>(?:file://)?/(?:home|Users|tmp|var|private)/[^<>\s]+)>")
+_HREF_RE = re.compile(r"""(?P<pre>\bhref\s*=\s*)(?P<q>["'])(?P<t>[^"'\n]*)(?P=q)""", re.I)
 _REFDEF_RE = re.compile(r"^(?P<pre>[ ]{0,3}\[(?P<label>[^\]\n]+)\]:[ \t]*)(?P<dest><[^>\n]+>|\S+)(?P<rest>.*)$", re.M)
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 _FILE_SCHEME_RE = re.compile(r"^file:(?://(?:localhost)?)?", re.I)
@@ -1831,15 +1835,42 @@ def rewrite_local_links(text: str | None, repo: str, ref: str | None, roots: lis
                     return m.group("pre") + github_blob_url(repo, ref, rel or "", lines, tree=tree) + m.group("rest")
                 return m.group(0)
 
+            def href(m: re.Match[str]) -> str:
+                kind, rel, lines, tree = _map_link_target(m.group("t"), root_list)
+                if kind == "mapped":
+                    url = github_blob_url(repo, ref, rel or "", lines, tree=tree)
+                elif kind == "unmapped":
+                    url = "#"   # dead local target: drop it rather than link to a local path
+                else:
+                    return m.group(0)
+                return f"{m.group('pre')}{m.group('q')}{url}{m.group('q')}"
+
             seg = _MD_LINK_RE.sub(md, seg)
             seg = _AUTOLINK_RE.sub(auto, seg)
             seg = _REFDEF_RE.sub(refdef, seg)
+            seg = _HREF_RE.sub(href, seg)
             return seg
 
         return _map_outside_fences(text, fix_segment)
     except Exception as e:  # noqa: BLE001 — link rewriting must never break a review
         print(f"    ! github-link rewrite failed ({e!r}); posting body unchanged", file=sys.stderr)
         return text
+
+
+def github_links_only(text: str | None, repo: str, ref: str | None, number: int | None = None) -> str:
+    """Last-line guard run on EVERY body the overseer posts to GitHub (reviews, comments, PR bodies):
+    no hyperlink may point at a local path. Callers usually ran rewrite_local_links() with the real
+    worktree/clone roots already (idempotent: https links are left alone); this catches any path that
+    skipped it. This PR's throwaway worktree (<...>/.reviews-wt/PR-<number>) is recognised from the
+    text itself and mapped to blob URLs at `ref`; any other local target becomes plain code text."""
+    if not text:
+        return text or ""
+    roots: list[str] = []
+    if number is not None:
+        for m in re.finditer(rf"(?:file://)?(/[^\s()<>\"'\]\[`]*?/\.reviews-wt/PR-{int(number)})(?=[/:#)\s>\"']|$)", text):
+            if m.group(1) not in roots:
+                roots.append(m.group(1))
+    return rewrite_local_links(text, repo, ref, roots)
 
 
 def link_roots(repo_path: Path | None, wt: Path | None) -> list[Path]:
@@ -2927,6 +2958,7 @@ def flag_for_human_review(repo: str, number: int, pr: dict[str, Any], login: str
         else:
             body = human_review_comment(mention, reasons, meta, tier_info.get("reason") or "", verdict,
                                         reviewer, head, comment_note)
+            body = github_links_only(body, repo, head, number)
             cp = run(["gh", "pr", "comment", str(number), "--repo", repo, "--body", body], timeout=120)
             rec["comment"] = "posted" if cp.returncode == 0 else f"failed ({_one_line(cp.stderr or cp.stdout, 160)})"
         if "email" in channels:
@@ -3219,6 +3251,7 @@ def post_review_comment(repo: str, number: int, verdict: str, body: str,
         clean += (f"_Soft approval: flagged for human review ({soft_why}). Merge is held; a human must give "
                   "the actual approval._\n\n")
     clean += _clean_body(body)
+    clean = github_links_only(clean, repo, reviewed_sha, number)
     if reviewed_sha:
         clean += f"\n\n<!-- overseer-reviewed-sha: {reviewed_sha} -->"
     cp = run(["gh", "pr", "comment", str(number), "--repo", repo, "--body", clean], timeout=120)
@@ -3312,20 +3345,20 @@ def soft_approval_body(body: str, why: str) -> str:
 
 
 def submit_github_review(repo: str, number: int, verdict: str, body: str, *,
-                         soft_why: str | None = None) -> tuple[bool, str]:
+                         soft_why: str | None = None, reviewed_sha: str | None = None) -> tuple[bool, str]:
     """Post approve-with-feedback or request-changes. Never merges.
 
     soft_why set (PR flagged for human review) + APPROVE → a COMMENT review (soft approval), never a
     formal APPROVE: the human must approve. REQUEST_CHANGES is unaffected."""
     if soft_why is not None and verdict == "APPROVE":
         cp = run(["gh", "pr", "review", str(number), "--repo", repo, "--comment", "--body",
-                  soft_approval_body(body, soft_why)], timeout=120)
+                  github_links_only(soft_approval_body(body, soft_why), repo, reviewed_sha, number)], timeout=120)
         if cp.returncode != 0:
             return False, (cp.stderr or cp.stdout or "gh pr review failed").strip()
         return True, "COMMENT (soft APPROVE, pending human review)"
     event = "APPROVE" if verdict == "APPROVE" else "REQUEST_CHANGES"
     flag = "--approve" if event == "APPROVE" else "--request-changes"
-    clean = _clean_body(body)
+    clean = github_links_only(_clean_body(body), repo, reviewed_sha, number)
     cp = run(
         ["gh", "pr", "review", str(number), "--repo", repo, flag, "--body", clean],
         timeout=120,
@@ -3823,7 +3856,8 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                     ok, detail = post_review_comment(repo, number, verdict, body, reviewed_sha=reviewed_sha,
                                                      soft_why=soft_why)
                 else:
-                    ok, detail = submit_github_review(repo, number, verdict, body, soft_why=soft_why)
+                    ok, detail = submit_github_review(repo, number, verdict, body, soft_why=soft_why,
+                                                      reviewed_sha=reviewed_sha)
                 if soft_why is not None:
                     outcome.append("soft approval (needs human review)")
                 if ok:
@@ -4562,7 +4596,7 @@ def write_dependabot_artifact(repo: str, meta: dict[str, Any], text: str) -> Pat
 
 def dependabot_comment(verdict: str, headline: str, mentions: list[str] | None, owners_why: str,
                        rationale: str, ci: dict[str, Any], meta: dict[str, Any], harness: str | None,
-                       body: str | None) -> str:
+                       body: str | None, repo: str | None = None) -> str:
     lines = [f"{DEPENDABOT_MARKER} — VERDICT: {verdict}** — {headline}", ""]
     if mentions:
         lines += [f"cc {' '.join(mentions)} — please review/resolve this dependency update "
@@ -4576,7 +4610,10 @@ def dependabot_comment(verdict: str, headline: str, mentions: list[str] | None, 
         if len(clean) > 55000:
             clean = clean[:55000] + "\n\n… [truncated]"
         lines += ["", "<details><summary>Full triage</summary>", "", clean, "", "</details>"]
-    return "\n".join(lines) + "\n"
+    out = "\n".join(lines) + "\n"
+    if repo:
+        out = github_links_only(out, repo, meta.get("headRefOid"), meta.get("number"))
+    return out
 
 
 def triage_dependabot_one(entry: dict[str, Any], repo_path: Path, pr: dict[str, Any], login: str,
@@ -4683,7 +4720,8 @@ def _triage_dependabot_one(entry: dict[str, Any], repo_path: Path, pr: dict[str,
             mok, mdetail = admin_merge(repo, number, method, expected_head=meta.get("headRefOid"))
             if mok:
                 print(f"    github: {mdetail}")
-                c = dependabot_comment("SAFE_MERGE", f"merged ({method})", None, "", rationale, ci, meta, hid, body)
+                c = dependabot_comment("SAFE_MERGE", f"merged ({method})", None, "", rationale, ci, meta, hid, body,
+                                       repo=repo)
                 cp2 = run(["gh", "pr", "comment", str(number), "--repo", repo, "--body", c], timeout=120)
                 if cp2.returncode != 0:
                     print(f"    note: merged but audit comment failed: {(cp2.stderr or '').strip()[:200]}")
@@ -4695,7 +4733,7 @@ def _triage_dependabot_one(entry: dict[str, Any], repo_path: Path, pr: dict[str,
             headline = {"NEEDS_CODE": "needs code changes before merging",
                         "HOLD": "not auto-merged; needs a human decision"}.get(final, "not auto-merged")
 
-        c = dependabot_comment(final, headline, mentions, owners_why, rationale, ci, meta, hid, body)
+        c = dependabot_comment(final, headline, mentions, owners_why, rationale, ci, meta, hid, body, repo=repo)
         if not live:
             print(f"    {tag}would comment (no merge) mentioning {' '.join(mentions)} [{owners_why}]:")
             for ln in c.splitlines()[:5]:
