@@ -3843,6 +3843,8 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                                                  head=reviewed_sha, merge_candidate=(action == "merge"),
                                                  review_body=body, review_withheld=review_withheld,
                                                  review_path=path)
+            merged = False
+            ci_blocked = False
             if action == "merge":
                 held, held_why = (False, "")
                 if ok:
@@ -3873,9 +3875,11 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                     if mok:
                         print(f"    github: {mdetail}")
                         outcome.append("merged")
+                        merged = True
                     else:
                         print(f"    ! not merged: {mdetail}", file=sys.stderr)
                         outcome.append(f"not merged ({_one_line(mdetail, 80)})")
+                        ci_blocked = mdetail.startswith("CI gate blocked merge:")
             elif mode == "self_review" and verdict == "APPROVE":
                 if not merge_on_approve:
                     why = "merge_on_approve=false"
@@ -3883,6 +3887,12 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                     why = "draft" if pr.get("isDraft") else ("not authored by " + login if not own else "n/a")
                 print(f"    self_review: not merging ({why})")
                 outcome.append(f"not merged ({why})")
+            if ok and own and not pr.get("isDraft") and verdict == "APPROVE" and not merged and not ci_blocked:
+                meta_files = [f.get("path") for f in ((tier_info.get("meta") or {}).get("files") or []) if f.get("path")]
+                review_files = meta_files or changed_paths_from_diff(diff)
+                req_detail = maybe_request_codeowner_review(repo, repo_path, pr, login, review_files)
+                if req_detail:
+                    outcome.append(req_detail)
             return path
     finally:
         set_active_tier(None, None)
@@ -4405,13 +4415,12 @@ def load_codeowners(root: Path, base: str | None = None
     return None, []
 
 
-def codeowners_for(root: Path, files: list[str], fallback: str,
-                   base: str | None = None) -> tuple[list[str], str]:
-    """(mentions, explanation). Last matching rule wins per file (GitHub semantics)."""
+def _match_codeowners(root: Path, files: list[str], base: str | None = None
+                      ) -> tuple[str | None, list[str], list[str]]:
+    """Return (loc, matched_owners, matched_patterns) using GitHub last-match-wins semantics."""
     loc, rules = load_codeowners(root, base)
-    fb = fallback if fallback.startswith("@") else f"@{fallback}"
     if not loc:
-        return [fb], "no CODEOWNERS file; default owner"
+        return None, [], []
     owners: list[str] = []
     matched_patterns: list[str] = []
     for path in files:
@@ -4425,9 +4434,117 @@ def codeowners_for(root: Path, files: list[str], fallback: str,
                     owners.append(o)
             if hit[1] not in matched_patterns:
                 matched_patterns.append(hit[1])
+    return loc, owners, matched_patterns
+
+
+def codeowners_for(root: Path, files: list[str], fallback: str,
+                   base: str | None = None) -> tuple[list[str], str]:
+    """(mentions, explanation). Last matching rule wins per file (GitHub semantics)."""
+    loc, owners, matched_patterns = _match_codeowners(root, files, base)
+    fb = fallback if fallback.startswith("@") else f"@{fallback}"
+    if not loc:
+        return [fb], "no CODEOWNERS file; default owner"
     if not owners:
         return [fb], f"{loc} has no owner for the changed paths; default owner"
     return owners, f"{loc} rules {', '.join(f'`{p}`' for p in matched_patterns)}"
+
+
+def find_codeowner_reviewers(root: Path, files: list[str], author_login: str,
+                             base: str | None = None) -> tuple[list[str], list[str], str]:
+    """Return (user_logins, team_slugs, reason) from CODEOWNERS for files, excluding author_login."""
+    loc, owners, matched_patterns = _match_codeowners(root, files, base)
+    if not loc:
+        return [], [], "no CODEOWNERS file"
+    if not owners:
+        return [], [], f"{loc} has no owner for the changed paths"
+    author_l = (author_login or "").lstrip("@").lower()
+    users: list[str] = []
+    teams: list[str] = []
+    seen_u: set[str] = set()
+    seen_t: set[str] = set()
+    for raw in owners:
+        if not raw.startswith("@"):
+            continue
+        handle = raw[1:].strip()
+        if not handle:
+            continue
+        if "/" in handle:
+            slug = handle.split("/", 1)[1].strip()
+            if slug and slug.lower() not in seen_t:
+                seen_t.add(slug.lower())
+                teams.append(slug)
+        elif handle.lower() != author_l and handle.lower() not in seen_u:
+            seen_u.add(handle.lower())
+            users.append(handle)
+    if not users and not teams:
+        return [], [], f"{loc} matched only author/non-GitHub handles ({', '.join(owners)})"
+    return users, teams, f"{loc} rules {', '.join(f'`{p}`' for p in matched_patterns)}"
+
+
+def _existing_review_requests(pr: dict[str, Any]) -> tuple[set[str], set[str]]:
+    req_users: set[str] = set()
+    req_teams: set[str] = set()
+    for r in pr.get("reviewRequests") or []:
+        if isinstance(r, dict):
+            if r.get("login"):
+                req_users.add(str(r["login"]).lower())
+            if r.get("slug"):
+                req_teams.add(str(r["slug"]).lower())
+            elif r.get("name") and not r.get("login"):
+                req_teams.add(str(r["name"]).lower())
+        elif isinstance(r, str) and r.strip():
+            s = r.strip().lstrip("@").lower()
+            if "/" in s:
+                req_teams.add(s.split("/", 1)[1])
+            else:
+                req_users.add(s)
+    return req_users, req_teams
+
+
+def _format_reviewer_handles(repo: str, users: list[str], teams: list[str]) -> list[str]:
+    org = repo.split("/", 1)[0] if "/" in repo else ""
+    return [f"@{u}" for u in users] + [f"@{org}/{t}" if org else f"@{t}" for t in teams]
+
+
+def request_pr_reviewers(repo: str, number: int, users: list[str], teams: list[str]) -> tuple[bool, str]:
+    """Request GitHub PR reviews via REST API (avoids gh pr edit Projects-classic GraphQL bug)."""
+    cmd = ["gh", "api", "-X", "POST", f"repos/{repo}/pulls/{number}/requested_reviewers"]
+    for u in users:
+        cmd += ["-f", f"reviewers[]={u}"]
+    for t in teams:
+        cmd += ["-f", f"team_reviewers[]={t}"]
+    cp = run(cmd, timeout=120)
+    if cp.returncode != 0:
+        return False, (cp.stderr or cp.stdout or "gh api requested_reviewers failed").strip()
+    return True, f"requested review from {', '.join(_format_reviewer_handles(repo, users, teams))}"
+
+
+def maybe_request_codeowner_review(repo: str, repo_path: Path, pr: dict[str, Any], login: str,
+                                   files: list[str], *, dry_run: bool = False) -> str | None:
+    """Look up CODEOWNERS for an approved, non-merged own PR and request review(s).
+
+    Returns a short summary string when a review was requested (live), else None.
+    """
+    users, teams, why = find_codeowner_reviewers(repo_path, files, login, pr.get("baseRefName"))
+    if not users and not teams:
+        print(f"    codeowners{' (dry-run)' if dry_run else ''}: {why}; no review requested")
+        return None
+    req_users, req_teams = _existing_review_requests(pr)
+    new_users = [u for u in users if u.lower() not in req_users]
+    new_teams = [t for t in teams if t.lower() not in req_teams]
+    if not new_users and not new_teams:
+        print(f"    codeowners{' (dry-run)' if dry_run else ''}: already requested ({why})")
+        return None
+    targets = _format_reviewer_handles(repo, new_users, new_teams)
+    if dry_run:
+        print(f"    codeowners (dry-run): would request review from {', '.join(targets)} ({why})")
+        return None
+    ok, detail = request_pr_reviewers(repo, int(pr["number"]), new_users, new_teams)
+    if ok:
+        print(f"    github: {detail} ({why})")
+        return detail
+    print(f"    ! codeowner review request failed: {detail}", file=sys.stderr)
+    return None
 
 
 def build_dependabot_prompt(repo: str, meta: dict[str, Any], ci: dict[str, Any], context: str,
@@ -5309,6 +5426,7 @@ def main() -> int:
                 continue
             if args.dry_run:
                 approve_plan = plan_action(mode, "APPROVE", pr, login, merge_on_approve=merge_on_approve)
+                th_, h_ = False, False
                 if approve_plan == "merge":
                     g_ok, g_reason, _h, g_ci = ci_merge_gate(repo, int(pr["number"]))
                     if g_ci and g_ci["state"] == "pending" and URL_RUN:
@@ -5352,6 +5470,7 @@ def main() -> int:
                         why = f"excluded {', '.join(exclude)} (latest commit); {why}"
                     print(f"    harness pick (dry-run): {h['id']} ({why})")
                     tcfg = load_tiers()
+                    m_, d_, f_ = None, None, False
                     if tcfg:
                         m_ = fetch_classify_meta(repo, num)
                         d_ = fetch_pr_diff(repo, num)
@@ -5381,6 +5500,18 @@ def main() -> int:
                                   f": {'; '.join(rs_)}")
                         else:
                             print(f"    human-review (dry-run): no ({wn_})")
+                    own_ = bool(login) and pr_author(pr).lower() == login.lower()
+                    if own_ and not pr.get("isDraft") and (
+                        approve_plan != "merge" or th_ or h_
+                        or (tcfg and f_ and human_review_config(tcfg).get("hold_merge", True))
+                    ):
+                        dry_files = (
+                            [f.get("path") for f in ((m_ or {}).get("files") or []) if f.get("path")]
+                            or changed_paths_from_diff(d_ or "")
+                        )
+                        if not dry_files and load_codeowners(path, pr.get("baseRefName"))[0]:
+                            dry_files = changed_paths_from_diff(fetch_pr_diff(repo, num))
+                        maybe_request_codeowner_review(repo, path, pr, login, dry_files, dry_run=True)
                 else:
                     print("    harness pick (dry-run): none now (all non-excluded harnesses cooling down) → would defer")
                 continue
