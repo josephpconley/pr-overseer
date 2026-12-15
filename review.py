@@ -18,7 +18,7 @@ merge call and always runs ci_merge_gate() first — ALL reported checks must be
 on the reviewed head SHA (no checks configured = green); pending / failing / unknown /
 status-fetch error → no merge (fail closed).
 
-Scope: review mode → only PRs with review-requested:@me. self_review mode → all open
+Scope: review mode → PRs with review-requested:@me (plus PRs you left CHANGES_REQUESTED on, re-reviewed only after new commits). self_review mode → all open
 non-draft PRs authored by github_login (no review request needed), plus PRs that
 request github_login's review (other authors still get a normal review, never merged).
 Dependabot PRs are skipped in the normal review/self_review loops. They have their
@@ -573,7 +573,36 @@ def read_context(repo_path: Path, changed_files: list[str] | None = None) -> str
     return "\n".join(parts + nested)
 
 
+def list_changes_requested_prs(repo: str, login: str) -> list[dict[str, Any]]:
+    """Open non-draft PRs by others that login reviewed and that still carry a CHANGES_REQUESTED decision.
+    Candidates only: existing_review_by(rereview=True) decides whether new commits since login's review
+    make one worth re-reviewing. Best effort: any failure -> [] (they just stay skipped)."""
+    cp = run(["gh", "pr", "list", "--repo", repo, "--state", "open", "--search",
+              "reviewed-by:@me review:changes_requested", "--limit", "50", "--json",
+              "number,title,url,headRefName,baseRefName,isDraft,author,reviewRequests"])
+    if cp.returncode != 0:
+        print(f"  note: could not list changes-requested PRs for {repo}: {(cp.stderr or '').strip()[:120]}")
+        return []
+    try:
+        prs = json.loads(cp.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+    return [p for p in prs if not p.get("isDraft") and pr_author(p).lower() != login.lower()]
+
+
 def list_review_requested_prs(repo: str, login: str) -> list[dict[str, Any]]:
+    """PRs to consider for a review pass: those requesting login's review, plus PRs login already reviewed
+    with CHANGES_REQUESTED (they are re-reviewed only if commits landed since; see existing_review_by)."""
+    out = _list_review_requested_raw(repo, login)
+    seen = {int(p["number"]) for p in out}
+    for pr in list_changes_requested_prs(repo, login):
+        if int(pr["number"]) not in seen:
+            out.append(pr)
+            seen.add(int(pr["number"]))
+    return out
+
+
+def _list_review_requested_raw(repo: str, login: str) -> list[dict[str, Any]]:
     """Open PRs in this repo where the user is a requested reviewer."""
     # Per-repo search keeps results scoped to repos.json; review-requested:@me is the gate.
     cp = run(
@@ -3263,14 +3292,98 @@ def is_dependabot_pr(pr: dict[str, Any]) -> bool:
 SELF_REVIEW_MARKER = "**Overseer self-review"
 
 
+def _request_logins(reqs: Any) -> set[str]:
+    out: set[str] = set()
+    for r in reqs or []:
+        if isinstance(r, dict):
+            v = r.get("login") or ""
+        else:
+            v = str(r)
+        if v:
+            out.add(v.lower())
+    return out
+
+
+def review_request_events(repo: str, number: int, login: str) -> list[str] | None:
+    """created_at timestamps of every review_requested event naming login (issue events API).
+    None if gh fails (caller fails closed)."""
+    cp = run(["gh", "api", f"repos/{repo}/issues/{number}/events?per_page=100", "--paginate", "--jq",
+              '.[] | select(.event=="review_requested") | '
+              '{at: .created_at, who: (.requested_reviewer.login // "")}'], timeout=120)
+    if cp.returncode != 0:
+        return None
+    out: list[str] = []
+    for line in (cp.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if str(e.get("who") or "").lower() == login.lower() and e.get("at"):
+            out.append(str(e["at"]))
+    return out
+
+
+def rereview_reason(repo: str, number: int, login: str, data: dict[str, Any],
+                    mine: list[dict[str, Any]]) -> tuple[str | None, str | None]:
+    """Decide whether a PR login already reviewed deserves another review.
+
+    -> (rereview_why, skip_why); at most one is set. (None, None) is never returned for a PR that has
+    a submitted review: the caller treats "neither" as a plain already-reviewed skip.
+    (a) login is in reviewRequests AND a review_requested event for login is newer than login's latest
+        submitted review (GitHub clears the request when a review is submitted, so the overseer's own
+        fresh review ends the loop).
+    (b) login's latest submitted review is CHANGES_REQUESTED and commits landed after it (by the
+        review's commit oid; falls back to commit dates when the oid is missing).
+    A failing GitHub call returns skip_why (fail closed: retry next tick, never duplicate).
+    """
+    ordered = sorted(mine, key=lambda r: _parse_ts(r.get("submittedAt")) or datetime.min.replace(tzinfo=timezone.utc))
+    last = ordered[-1]
+    last_at = _parse_ts(last.get("submittedAt"))
+    state = (last.get("state") or "").upper()
+    # (a) re-requested after the last review
+    if login.lower() in _request_logins(data.get("reviewRequests")):
+        evs = review_request_events(repo, number, login)
+        if evs is None:
+            return None, "could not check review-request events; skipping to avoid a duplicate"
+        newer = [e for e in evs if last_at and (_parse_ts(e) or last_at) > last_at]
+        if newer:
+            return (f"re-review: re-requested after your last review ({state} {last.get('submittedAt') or '?'}; "
+                    f"re-requested {max(newer)})"), None
+    # (b) new commits after a CHANGES_REQUESTED review
+    if state == "CHANGES_REQUESTED":
+        commits = data.get("commits") or []
+        head = (data.get("headRefOid") or "").strip().lower()
+        sha = ((last.get("commit") or {}).get("oid") or "").strip().lower() if isinstance(last.get("commit"), dict) else ""
+        new_n = 0
+        if sha and head:
+            if not (head.startswith(sha) or sha.startswith(head)):
+                idx = next((i for i, k in enumerate(commits) if (k.get("oid") or "").lower().startswith(sha)), None)
+                new_n = len(commits[idx + 1:]) if idx is not None else max(1, len(commits[-1:]))
+        elif last_at:
+            new_n = len([k for k in commits if (_parse_ts(k.get("committedDate")) or last_at) > last_at])
+        if new_n:
+            return (f"re-review: {new_n} new commit(s) since your CHANGES_REQUESTED "
+                    f"({last.get('submittedAt') or '?'})"), None
+    return None, None
+
+
 def existing_review_by(repo: str, number: int, login: str,
-                       markers: tuple[str, ...] = (SELF_REVIEW_MARKER,)) -> str | None:
+                       markers: tuple[str, ...] = (SELF_REVIEW_MARKER,),
+                       rereview: bool = False, notes: list[str] | None = None) -> str | None:
     """Return a human reason if login already reviewed this PR, else None.
 
     Fails CLOSED: if gh can't tell us, return a reason so we skip rather than
     risk a duplicate review (it will be retried on the next tick).
+
+    rereview=True (review-mode loop only): a PR login already reviewed is NOT skipped when login was
+    re-requested after the last review, or the last review is CHANGES_REQUESTED and commits landed
+    after it. The "re-review: ..." reason is appended to notes (if given) and None is returned.
     """
-    cp = run(["gh", "pr", "view", str(number), "--repo", repo, "--json", "reviews,comments"],
+    fields = "reviews,comments" + (",reviewRequests,commits,headRefOid" if rereview else "")
+    cp = run(["gh", "pr", "view", str(number), "--repo", repo, "--json", fields],
              timeout=120)
     if cp.returncode != 0:
         return f"could not check existing reviews ({(cp.stderr or '').strip()[:160]}); skipping to avoid a duplicate"
@@ -3287,6 +3400,14 @@ def existing_review_by(repo: str, number: int, login: str,
     mine = [r for r in (data.get("reviews") or [])
             if _who(r) == login_l and (r.get("state") or "").upper() != "PENDING"]
     if mine:
+        if rereview:
+            why_re, why_skip = rereview_reason(repo, number, login, data, mine)
+            if why_skip:
+                return why_skip
+            if why_re:
+                if notes is not None:
+                    notes.append(why_re)
+                return None
         last = mine[-1]
         return (f"already has your review ({last.get('state')}, "
                 f"{last.get('submittedAt') or '?'}; {len(mine)} total)")
@@ -5522,11 +5643,15 @@ def main() -> int:
                       "in self_review repos")
                 continue
             elif not args.force:
-                why = existing_review_by(repo, num, login) or withheld_human_review_by(repo, num)
+                re_notes: list[str] = []
+                why = existing_review_by(repo, num, login, rereview=True, notes=re_notes) \
+                    or withheld_human_review_by(repo, num)
                 if why:
                     # Quiet: no leading "!" so cron-run.sh doesn't log idle skips.
                     print(f"  skip PR #{pr['number']} by {pr_author(pr) or '?'}: {pr['title']} → {why}")
                     continue
+                if re_notes:
+                    print(f"  PR #{pr['number']} by {pr_author(pr) or '?'}: {pr['title']} → {re_notes[0]}")
             if action == "fix":
                 # Pre-check (same set fix_one's run_harness_chain will try: FIX_RUNNERS, cooldowns, PATH).
                 fx_elig, fx_why, fx_next = eligible_harnesses(harnesses_path, runners=FIX_RUNNERS)

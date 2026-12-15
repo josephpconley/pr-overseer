@@ -521,14 +521,21 @@ Pre-timestamp history is in `logs/cron.log.pre-timestamps` (auto-deleted after 7
 Every completed tick also writes `logs/health.json` (gitignored) with `last_tick_at`, `last_success_at`, `last_exit_code`, `consecutive_failures`, `last_error_excerpt` (short, token-redacted), and `alerted`. A lock-busy flock skip is not a tick and is not a failure. After 3 consecutive non-zero exits (including a crash while loading `repos.json` before `review.py` gets into its main loop), `health.py` sends one email to `human_review.email_to` via the existing SMTP/sendmail path, then stays quiet until the first successful tick, which sends one `PR overseer recovered` email. Test: `python3 test_health.py`. Dry-run a record without sending: `python3 health.py --record --exit-code 1 --log-file /tmp/tick.log --dry-run`.
 
 
-### Each PR is auto-reviewed at most once (except self_review REQUEST_CHANGES — see below)
+### Each PR is auto-reviewed at most once — unless re-requested or fixed after CHANGES_REQUESTED
 
-In **all modes**, before any harness runs the overseer checks GitHub (`gh pr view N --json reviews,comments`). It skips the PR (`skip PR #N ... → already has your review` or `... overseer self-review comment`) when either is true:
+In **all modes**, before any harness runs the overseer checks GitHub (`gh pr view N --json reviews,comments,reviewRequests,commits,headRefOid`). It skips the PR (`skip PR #N ... → already has your review` or `... overseer self-review comment`) when either is true:
 
 - `github_login` already has a **submitted** review on it (APPROVED / CHANGES_REQUESTED / COMMENTED / DISMISSED; PENDING drafts don't count), or
 - `github_login` already has an issue comment starting with `**Overseer self-review` (the marker `self_review` posts on own PRs, which can't get a formal review).
 
-New commits after a review do **not** trigger another review — **except** on your own `self_review` PRs whose latest overseer verdict is REQUEST_CHANGES (next section). If the GitHub check fails, the PR is skipped (fail closed) and retried on the next tick. A PR is also only handled once per run. To force a re-review: `pr-overseer-review --repo owner/name --pr N --force`. Skip lines have no leading `!`, so idle cron ticks stay out of `logs/cron.log`.
+**Re-review exceptions (review loop, other people's PRs; added 2026-12-15).** A PR you already reviewed is reviewed again (the skip line becomes `PR #N ... → re-review: <reason>`) when either:
+
+- **(a) re-requested:** you are in `reviewRequests` now **and** a `review_requested` event for you (issue events API) is newer than your latest submitted review — `re-review: re-requested after your last review`; or
+- **(b) fixed after CHANGES_REQUESTED:** your latest submitted review is CHANGES_REQUESTED and commits landed after it (compared by the review's commit oid vs the PR head; commit dates if the oid is missing; a force-push that drops the reviewed oid counts as new commits) — `re-review: N new commit(s) since your CHANGES_REQUESTED`.
+
+For (b) to see PRs you are no longer requested on, the review loop also lists open non-draft PRs by others matching `reviewed-by:@me review:changes_requested` (best effort; a listing failure just leaves them skipped). **No loop:** the overseer's new review is newer than both the request event and the commits, and GitHub clears the request when a review is submitted, so the next tick skips again. A latest APPROVED / COMMENTED review is never re-reviewed on new commits alone. If any GitHub call (view or events) fails, the PR is skipped (fail closed) and retried next tick; skips don't count toward `--max-reviews`. Dependabot triage and the self_review own-PR path (next section) keep their own rules. Tests: `python3 test_rereview.py`.
+
+Otherwise new commits after a review do **not** trigger another review — **except** on your own `self_review` PRs whose latest overseer verdict is REQUEST_CHANGES (next section). A PR is also only handled once per run. To force a re-review: `pr-overseer-review --repo owner/name --pr N --force`. Skip lines have no leading `!`, so idle cron ticks stay out of `logs/cron.log`.
 
 ### self_review: address REQUEST_CHANGES feedback (added 2026-11-04)
 For **your own PRs in `self_review` repos only** (never `review` repos, never Dependabot), the gate looks at your **latest** overseer verdict (your submitted reviews + `**Overseer self-review — VERDICT: …**` comments):
