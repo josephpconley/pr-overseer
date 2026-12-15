@@ -4481,24 +4481,45 @@ def find_codeowner_reviewers(root: Path, files: list[str], author_login: str,
     return users, teams, f"{loc} rules {', '.join(f'`{p}`' for p in matched_patterns)}"
 
 
-def _existing_review_requests(pr: dict[str, Any]) -> tuple[set[str], set[str]]:
-    req_users: set[str] = set()
-    req_teams: set[str] = set()
-    for r in pr.get("reviewRequests") or []:
+def _is_bot_reviewer(r: dict[str, Any], name: str) -> bool:
+    typename = str(r.get("__typename") or r.get("type") or "").lower()
+    if typename == "bot" or r.get("is_bot"):
+        return True
+    low = name.lower()
+    return low.endswith("[bot]") or low == "copilot" or low.startswith("copilot-")
+
+
+def _human_review_requests(review_requests: list[Any] | None, author_login: str = "") -> list[str]:
+    """Return human user handles or team handles currently in reviewRequests."""
+    author_l = (author_login or "").lstrip("@").lower()
+    out: list[str] = []
+    for r in review_requests or []:
         if isinstance(r, dict):
-            if r.get("login"):
-                req_users.add(str(r["login"]).lower())
-            if r.get("slug"):
-                req_teams.add(str(r["slug"]).lower())
-            elif r.get("name") and not r.get("login"):
-                req_teams.add(str(r["name"]).lower())
+            login = str(r.get("login") or "").strip()
+            slug = str(r.get("slug") or "").strip()
+            name = str(r.get("name") or "").strip()
+            if login:
+                if not _is_bot_reviewer(r, login) and login.lower() != author_l:
+                    out.append(f"@{login}")
+            elif slug or name:
+                out.append(f"@{slug or name}")
         elif isinstance(r, str) and r.strip():
-            s = r.strip().lstrip("@").lower()
-            if "/" in s:
-                req_teams.add(s.split("/", 1)[1])
-            else:
-                req_users.add(s)
-    return req_users, req_teams
+            s = r.strip().lstrip("@")
+            if not s.lower().endswith("[bot]") and s.lower() != author_l:
+                out.append(f"@{s}")
+    return out
+
+
+def _fetch_pr_review_requests(repo: str, number: int) -> list[Any] | None:
+    cp = run(["gh", "pr", "view", str(number), "--repo", repo, "--json", "reviewRequests"], timeout=60)
+    if cp.returncode != 0:
+        return None
+    try:
+        data = json.loads(cp.stdout or "{}")
+    except json.JSONDecodeError:
+        return None
+    reqs = data.get("reviewRequests") if isinstance(data, dict) else None
+    return reqs if isinstance(reqs, list) else None
 
 
 def _format_reviewer_handles(repo: str, users: list[str], teams: list[str]) -> list[str]:
@@ -4521,25 +4542,32 @@ def request_pr_reviewers(repo: str, number: int, users: list[str], teams: list[s
 
 def maybe_request_codeowner_review(repo: str, repo_path: Path, pr: dict[str, Any], login: str,
                                    files: list[str], *, dry_run: bool = False) -> str | None:
-    """Look up CODEOWNERS for an approved, non-merged own PR and request review(s).
+    """Look up CODEOWNERS for an approved, non-merged own PR and request review(s)
+    only when no human review is already requested.
 
     Returns a short summary string when a review was requested (live), else None.
     """
+    existing_humans = _human_review_requests(pr.get("reviewRequests"), login)
+    if existing_humans:
+        print(f"    codeowners{' (dry-run)' if dry_run else ''}: human review already requested "
+              f"({', '.join(existing_humans)}); skipping")
+        return None
     users, teams, why = find_codeowner_reviewers(repo_path, files, login, pr.get("baseRefName"))
     if not users and not teams:
         print(f"    codeowners{' (dry-run)' if dry_run else ''}: {why}; no review requested")
         return None
-    req_users, req_teams = _existing_review_requests(pr)
-    new_users = [u for u in users if u.lower() not in req_users]
-    new_teams = [t for t in teams if t.lower() not in req_teams]
-    if not new_users and not new_teams:
-        print(f"    codeowners{' (dry-run)' if dry_run else ''}: already requested ({why})")
-        return None
-    targets = _format_reviewer_handles(repo, new_users, new_teams)
+    if not dry_run:
+        fresh_reqs = _fetch_pr_review_requests(repo, int(pr["number"]))
+        if fresh_reqs is not None:
+            fresh_humans = _human_review_requests(fresh_reqs, login)
+            if fresh_humans:
+                print(f"    codeowners: human review already requested ({', '.join(fresh_humans)}); skipping")
+                return None
+    targets = _format_reviewer_handles(repo, users, teams)
     if dry_run:
         print(f"    codeowners (dry-run): would request review from {', '.join(targets)} ({why})")
         return None
-    ok, detail = request_pr_reviewers(repo, int(pr["number"]), new_users, new_teams)
+    ok, detail = request_pr_reviewers(repo, int(pr["number"]), users, teams)
     if ok:
         print(f"    github: {detail} ({why})")
         return detail

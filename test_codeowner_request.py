@@ -85,16 +85,21 @@ class RequestReviewersApi(unittest.TestCase):
         (self.tmp / ".github").mkdir()
         (self.tmp / ".github/CODEOWNERS").write_text("* @me @alice @acme/platform\n")
 
-    def test_filters_existing_requests_and_posts_rest_api(self):
+    def test_requests_users_and_teams_when_only_bot_requested(self):
         pr = {
             "number": 42,
-            "reviewRequests": [{"login": "Alice"}],
+            "reviewRequests": [
+                {"__typename": "Bot", "login": "copilot-pull-request-reviewer"},
+                {"login": "coderabbitai[bot]"},
+            ],
         }
         calls = []
 
         def fake_run(cmd, **kw):
             calls.append(cmd)
-            if cmd[0] == "gh" and cmd[1] == "api":
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return cp(0, json.dumps({"reviewRequests": pr["reviewRequests"]}))
+            if cmd[:2] == ["gh", "api"]:
                 return cp(0, "{}")
             return cp(1, "", "")
 
@@ -102,27 +107,43 @@ class RequestReviewersApi(unittest.TestCase):
             out = io.StringIO()
             with redirect_stdout(out):
                 res = rv.maybe_request_codeowner_review("acme/app", self.tmp, pr, "me", ["a.py"])
-        self.assertEqual(res, "requested review from @acme/platform")
+        self.assertEqual(res, "requested review from @alice, @acme/platform")
         api_calls = [c for c in calls if c[:2] == ["gh", "api"]]
         self.assertEqual(len(api_calls), 1)
         self.assertEqual(
             api_calls[0],
             ["gh", "api", "-X", "POST", "repos/acme/app/pulls/42/requested_reviewers",
-             "-f", "team_reviewers[]=platform"],
+             "-f", "reviewers[]=alice", "-f", "team_reviewers[]=platform"],
         )
 
-    def test_already_requested_is_noop(self):
-        pr = {
-            "number": 42,
-            "reviewRequests": [{"login": "alice"}, {"slug": "platform"}],
-        }
-        with mock.patch.object(rv, "run", return_value=cp(1, "", "")) as m:
+    def test_skips_when_any_human_review_already_requested(self):
+        # Even if @bob is not the CODEOWNER (@alice), an existing human request skips CODEOWNERS.
+        for reqs in ([{"login": "bob"}], [{"slug": "security"}]):
+            pr = {"number": 42, "reviewRequests": reqs}
+            with mock.patch.object(rv, "run", return_value=cp(1, "", "")) as m:
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    res = rv.maybe_request_codeowner_review("acme/app", self.tmp, pr, "me", ["a.py"])
+            self.assertIsNone(res)
+            self.assertIn("human review already requested", out.getvalue())
+            self.assertEqual(m.call_count, 0)
+
+    def test_skips_when_fresh_review_requests_has_human(self):
+        pr = {"number": 42, "reviewRequests": []}
+
+        def fake_run(cmd, **kw):
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return cp(0, json.dumps({"reviewRequests": [{"login": "bob"}]}))
+            if cmd[:2] == ["gh", "api"]:
+                raise AssertionError("should not post requested_reviewers")
+            return cp(1, "", "")
+
+        with mock.patch.object(rv, "run", side_effect=fake_run):
             out = io.StringIO()
             with redirect_stdout(out):
                 res = rv.maybe_request_codeowner_review("acme/app", self.tmp, pr, "me", ["a.py"])
         self.assertIsNone(res)
-        self.assertIn("already requested", out.getvalue())
-        self.assertFalse(any(c.args[0][:2] == ["gh", "api"] for c in m.call_args_list))
+        self.assertIn("human review already requested (@bob)", out.getvalue())
 
     def test_api_error_warns_without_raising(self):
         pr = {"number": 42, "reviewRequests": []}
