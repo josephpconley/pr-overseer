@@ -52,7 +52,7 @@ Latest-commit exclusion: the harness whose model made the PR's most recent commi
 (trailers / author / committer / Overseer-Fix-By) is never picked to review it.
 
 Each review runs in an isolated git worktree checked out to the PR head
-(../.reviews-wt/PR-<N> relative to the clone). Harness CLIs are NOT passed their
+(../.reviews-wt/<clone>/PR-<N> relative to the clone). Harness CLIs are NOT passed their
 own -w/--worktree flags; the overseer creates and removes the worktree explicitly.
 """
 from __future__ import annotations
@@ -147,11 +147,167 @@ def load_json(path: Path) -> dict[str, Any]:
 
 
 def save_json(path: Path, data: dict[str, Any]) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     with tmp.open("w") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
     tmp.replace(path)
+
+
+# --- Concurrency (added Dec 16, 2026) --------------------------------------------------------------
+# Review runs no longer share one global lock: cron starts up to N parallel loop "slots"
+# (cron-run.sh) and URL / comment-trigger runs start whenever they like. What keeps them apart:
+#   * a per-PR lock (locks/PR-<owner>__<repo>-<N>.lock), held for one PR's gate checks + review/fix.
+#     A run that finds it held skips that PR. flock is released by the kernel on any exit (crash,
+#     SIGKILL, reboot), so there is no stale-lock cleanup.
+#   * a per-clone git lock around fetch / worktree add / remove / prune (they share refs and
+#     .git/worktrees), held only for those seconds.
+#   * harnesses.json writes re-read the file under a lock and merge in only the one harness's state
+#     keys, so two runs hitting quota at once don't overwrite each other.
+# .overseer.lock is still taken by the batch runs (--dependabot, --test-refactor, --sync-labels).
+_DEFAULT_LOCKS_DIR = ROOT / "locks"
+LOCKS_DIR = _DEFAULT_LOCKS_DIR
+_TEST_LOCKS_DIR: Path | None = None
+
+
+def _locks_dir() -> Path:
+    """LOCKS_DIR, except under a test runner (unpatched): a private temp dir, so tests never share or
+    leave lock files with real runs (same idea as the USAGE_LOG test guard)."""
+    global _TEST_LOCKS_DIR
+    if LOCKS_DIR == _DEFAULT_LOCKS_DIR and ("unittest" in sys.modules or "PYTEST_CURRENT_TEST" in os.environ):
+        if _TEST_LOCKS_DIR is None:
+            _TEST_LOCKS_DIR = Path(tempfile.mkdtemp(prefix="overseer-test-locks-"))
+            import atexit
+            atexit.register(shutil.rmtree, _TEST_LOCKS_DIR, True)
+        return _TEST_LOCKS_DIR
+    return LOCKS_DIR
+PR_LOCK_RECENT_S = 180   # a PR another run finished this recently is skipped (GitHub API lag guard)
+_HELD_FLOCKS: dict[str, list[Any]] = {}   # path → [file handle, depth] (reentrant within one process)
+
+
+def _safe_name(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", s).strip("_") or "x"
+
+
+@contextlib.contextmanager
+def file_lock(path: Path):
+    """Blocking, reentrant (per process) exclusive flock on path."""
+    import fcntl
+    key = str(path)
+    held = _HELD_FLOCKS.get(key)
+    if held is not None:
+        held[1] += 1
+        try:
+            yield
+        finally:
+            held[1] -= 1
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = path.open("a+")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    _HELD_FLOCKS[key] = [fh, 1]
+    try:
+        yield
+    finally:
+        _HELD_FLOCKS.pop(key, None)
+        fh.close()   # closing releases the flock
+
+
+def repo_git_lock(repo_path: Path):
+    """Serialize fetch / worktree add / remove / prune on one clone across overseer processes."""
+    return file_lock(_locks_dir() / f"git-{_safe_name(str(Path(repo_path).expanduser().resolve()))}.lock")
+
+
+def pr_lock_path(repo: str, number: int) -> Path:
+    return _locks_dir() / f"PR-{_safe_name(repo.lower().replace('/', '__'))}-{int(number)}.lock"
+
+
+class PrLock:
+    """Exclusive per-PR lock held while one run checks + reviews/fixes a PR. On release it records
+    done_at in the lock file, so a run that grabs it right after can tell the PR was just handled."""
+
+    def __init__(self, repo: str, number: int, fh: Any):
+        self.repo, self.number, self.fh = repo, number, fh
+
+    def release(self) -> None:
+        if self.fh is None:
+            return
+        try:
+            self.fh.seek(0)
+            self.fh.truncate()
+            self.fh.write(json.dumps({"done_at": now_utc().isoformat().replace("+00:00", "Z"),
+                                      "pid": os.getpid()}) + "\n")
+            self.fh.flush()
+        except OSError:
+            pass
+        self.fh.close()
+        self.fh = None
+
+
+def acquire_pr_lock(repo: str, number: int, *, wait_s: int = 0,
+                    announce: Callable[[str], None] | None = None) -> PrLock | None:
+    """Take the PR's lock, waiting up to wait_s seconds. None if another run still holds it."""
+    import fcntl
+    path = pr_lock_path(repo, number)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = path.open("a+")
+    deadline = time.monotonic() + max(0, wait_s)
+    announced = False
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return PrLock(repo, number, fh)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                return None
+            if announce and not announced:
+                announce(f"another overseer run is working on {repo}#{number}; waiting up to "
+                         f"{max(1, wait_s // 60)} min...")
+                announced = True
+            time.sleep(15)
+
+
+def pr_lock_recently_done(lock: PrLock, within_s: int = PR_LOCK_RECENT_S) -> float | None:
+    """Seconds since another run released this PR's lock, if that was within within_s."""
+    try:
+        lock.fh.seek(0)
+        data = json.loads(lock.fh.read() or "{}")
+        done = datetime.fromisoformat(str(data.get("done_at")).replace("Z", "+00:00"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if int(data.get("pid") or 0) == os.getpid():
+        return None
+    age = (now_utc() - done).total_seconds()
+    return age if 0 <= age <= within_s else None
+
+
+_HARNESS_STATE_KEYS = ("cooldown_until", "auth_needed_since", "auth_alerted_at", "auth_error")
+
+
+def save_harness_state(path: Path, data: dict[str, Any], harness_id: str) -> None:
+    """Persist one harness's runtime state (cooldown + auth-alert keys) from the in-memory `data`
+    into harnesses.json without clobbering what other runs (or a hand edit) wrote since `data` was
+    loaded: re-read under a lock, replace only those keys on that harness, write back."""
+    mem = next((h for h in data.get("harnesses", []) if h.get("id") == harness_id), None)
+    if mem is None:
+        return
+    with file_lock(path.parent / f".{path.name}.lock"):
+        try:
+            disk = load_json(path)
+        except (OSError, ValueError):
+            disk = data
+        entries = disk.setdefault("harnesses", [])
+        tgt = next((h for h in entries if h.get("id") == harness_id), None)
+        if tgt is None:
+            entries.append(dict(mem))
+        else:
+            for k in _HARNESS_STATE_KEYS:
+                if k in mem:
+                    tgt[k] = mem[k]
+                else:
+                    tgt.pop(k, None)
+        save_json(path, disk)
 
 
 def _run_raw(cmd: list[str], *, cwd: Path | None = None, input_text: str | None = None,
@@ -761,11 +917,18 @@ def fetch_pr_diff(repo: str, number: int, wt: Path | None = None, base_ref: str 
 
 
 def worktree_dir(repo_path: Path, number: int) -> Path:
-    """Sibling .reviews-wt/PR-N next to the clone (../.reviews-wt/PR-N from inside the repo)."""
-    return (repo_path.parent / ".reviews-wt" / f"PR-{number}").resolve()
+    """Sibling .reviews-wt/<clone>/PR-N next to the clone (../.reviews-wt/<clone>/PR-N from inside it).
+    The clone-name level matters since reviews run in parallel: several clones share a parent dir,
+    and their PR numbers overlap."""
+    return (repo_path.parent / ".reviews-wt" / repo_path.name / f"PR-{number}").resolve()
 
 
 def remove_worktree(repo_path: Path, wt: Path) -> None:
+    with repo_git_lock(repo_path):
+        _remove_worktree(repo_path, wt)
+
+
+def _remove_worktree(repo_path: Path, wt: Path) -> None:
     if not wt.exists():
         # Still try to prune git's record if stale
         run(["git", "worktree", "prune"], cwd=repo_path, timeout=60)
@@ -783,10 +946,16 @@ def remove_worktree(repo_path: Path, wt: Path) -> None:
 
 
 def create_pr_worktree(repo_path: Path, number: int, head_ref_name: str | None) -> Path:
-    """Fetch PR head, then git worktree add ../.reviews-wt/PR-N <pr-head-ref>.
+    """Fetch PR head, then git worktree add ../.reviews-wt/<clone>/PR-N <pr-head-ref>.
 
     Prefers GitHub's pull/<N>/head ref so fork PRs work. Falls back to origin/<branch>.
+    Holds the clone's git lock throughout (other overseer runs fetch / add worktrees in parallel).
     """
+    with repo_git_lock(repo_path):
+        return _create_pr_worktree(repo_path, number, head_ref_name)
+
+
+def _create_pr_worktree(repo_path: Path, number: int, head_ref_name: str | None) -> Path:
     wt = worktree_dir(repo_path, number)
     # Clean any leftover from a crashed prior run
     remove_worktree(repo_path, wt)
@@ -871,7 +1040,7 @@ def set_cooldown(data: dict[str, Any], harness_id: str, until: datetime, path: P
         if h["id"] == harness_id:
             h["cooldown_until"] = until.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
             break
-    save_json(path or HARNESSES_PATH, data)
+    save_harness_state(path or HARNESSES_PATH, data, harness_id)
 
 
 # Fix 2026-11-06: the regex used to scan the full stdout, i.e. the REVIEW BODY.  A PR about
@@ -1027,7 +1196,7 @@ def handle_harness_auth_error(harness_data: dict[str, Any], harness_id: str,
     if not enabled:
         result["email"] = "off (auth_alert_enabled=false)"
         print(f"    harness-auth alert ({harness_id}): email disabled (auth_alert_enabled=false)")
-        save_json(hpath, harness_data)
+        save_harness_state(hpath, harness_data, harness_id)
         return result
 
     prev_alert = _parse_iso_utc(entry.get("auth_alerted_at"))
@@ -1036,7 +1205,7 @@ def handle_harness_auth_error(harness_data: dict[str, Any], harness_id: str,
         result["suppressed"] = True
         result["email"] = f"suppressed (already alerted {_fmt_local(prev_alert)}; next after {_fmt_local(next_at)})"
         print(f"    harness-auth alert ({harness_id}): {result['email']}")
-        save_json(hpath, harness_data)
+        save_harness_state(hpath, harness_data, harness_id)
         return result
 
     cfg = tiers_cfg if tiers_cfg is not None else load_tiers()
@@ -1057,30 +1226,31 @@ def handle_harness_auth_error(harness_data: dict[str, Any], harness_id: str,
         print(f"    harness-auth email ({harness_id}): {status}")
     else:
         print(f"    ! harness-auth email ({harness_id}): {status}", file=sys.stderr)
-    save_json(hpath, harness_data)
+    save_harness_state(hpath, harness_data, harness_id)
     return result
 
 
 def clear_harness_auth_alert(harnesses_path: Path | None, harness_id: str, *, clear_cooldown: bool = False) -> bool:
     """Clear stored auth-alert state for a harness (called automatically on success, or via CLI)."""
     hpath = harnesses_path or HARNESSES_PATH
-    try:
-        data = load_json(hpath)
-    except (OSError, ValueError):
-        return False
-    changed = False
-    for h in data.get("harnesses", []):
-        if h.get("id") == harness_id:
-            for k in _AUTH_STATE_KEYS:
-                if k in h:
-                    h.pop(k, None)
+    with file_lock(hpath.parent / f".{hpath.name}.lock"):
+        try:
+            data = load_json(hpath)
+        except (OSError, ValueError):
+            return False
+        changed = False
+        for h in data.get("harnesses", []):
+            if h.get("id") == harness_id:
+                for k in _AUTH_STATE_KEYS:
+                    if k in h:
+                        h.pop(k, None)
+                        changed = True
+                if clear_cooldown and h.get("cooldown_until") is not None:
+                    h["cooldown_until"] = None
                     changed = True
-            if clear_cooldown and h.get("cooldown_until") is not None:
-                h["cooldown_until"] = None
-                changed = True
-            break
-    if changed:
-        save_json(hpath, data)
+                break
+        if changed:
+            save_json(hpath, data)
     return changed
 
 
@@ -1219,6 +1389,7 @@ def scan_harnesses_auth(harnesses_path: Path, *, output_path: Path | str | None 
     entries = [h for h in (data.get("harnesses") or []) if isinstance(h, dict)]
 
     prev_tier = _ACTIVE_TIER
+    prev_timeout = _ACTIVE_TIMEOUT
     prev_models = dict(_ACTIVE_MODELS)
     cfg = tiers_cfg if tiers_cfg is not None else load_tiers()
     probe_tier = "everyday" if (cfg and isinstance(cfg.get("tiers"), dict) and "everyday" in cfg["tiers"]) else None
@@ -1234,6 +1405,7 @@ def scan_harnesses_auth(harnesses_path: Path, *, output_path: Path | str | None 
         _ACTIVE_MODELS.clear()
         _ACTIVE_MODELS.update(prev_models)
         globals()["_ACTIVE_TIER"] = prev_tier
+        globals()["_ACTIVE_TIMEOUT"] = prev_timeout
 
     ts = now or now_utc()
     counts = {k: 0 for k in ("ok", "needs_login", "quota", "missing", "timeout", "error", "unknown")}
@@ -1689,7 +1861,7 @@ def describe_latest_commit(exclude: dict[str, list[str]], info: dict[str, Any]) 
 
 
 # --- GitHub links in review feedback (added Dec 8, 2026) ------------------------------------------
-# Harness reviews run inside the throwaway PR worktree (../.reviews-wt/PR-N) and often cite files as
+# Harness reviews run inside the throwaway PR worktree (../.reviews-wt/<clone>/PR-N) and often cite files as
 # markdown links to that local path, e.g. [docs/auth.md](/home/jconley/workspace/ushahidi/.reviews-wt/PR-439/docs/auth.md:114)
 # or [AGENTS.md:35](file:///.../.reviews-wt/PR-2/AGENTS.md#L35). Those links are dead on GitHub.
 # Before a review body is saved / posted / emailed, rewrite_local_links() turns every link whose target
@@ -1962,14 +2134,14 @@ def github_links_only(text: str | None, repo: str, ref: str | None, number: int 
     """Last-line guard run on EVERY body the overseer posts to GitHub (reviews, comments, PR bodies):
     no hyperlink may point at a local path. Callers usually ran rewrite_local_links() with the real
     worktree/clone roots already (idempotent: https links are left alone); this catches any path that
-    skipped it. This PR's throwaway worktree (<...>/.reviews-wt/PR-<number>) is recognised from the
+    skipped it. This PR's throwaway worktree (<...>/.reviews-wt/[<clone>/]PR-<number>) is recognised from the
     text itself and mapped to blob URLs at `ref`; any other local target becomes plain code text.
     Fail closed: a rewrite error still strips local hyperlinks rather than posting the original body."""
     if not text:
         return text or ""
     roots: list[str] = []
     pr_pat = str(int(number)) if number is not None else r"\d+"
-    for m in re.finditer(rf"(?:file://)?(/[^\s()<>\"'\]\[`]*?/\.reviews-wt/PR-{pr_pat})(?=[/:#)\s>\"']|$)", text):
+    for m in re.finditer(rf"(?:file://)?(/[^\s()<>\"'\]\[`]*?/\.reviews-wt/(?:[\w.-]+/)?PR-{pr_pat})(?=[/:#)\s>\"']|$)", text):
         if m.group(1) not in roots:
             roots.append(m.group(1))
     try:
@@ -2030,7 +2202,7 @@ def _write_prompt_file(repo_path: Path, prompt: str) -> Path:
     return path
 
 
-def run_claude(repo_path: Path, prompt: str, *, timeout: int = 900) -> subprocess.CompletedProcess[str]:
+def run_claude(repo_path: Path, prompt: str, *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
     # Read-only tools; prompt via stdin so large diffs do not blow argv.
     return run(
         [
@@ -2040,11 +2212,11 @@ def run_claude(repo_path: Path, prompt: str, *, timeout: int = 900) -> subproces
         ],
         cwd=repo_path,
         input_text=prompt,
-        timeout=timeout,
+        timeout=timeout or harness_timeout(),
     )
 
 
-def run_cursor(repo_path: Path, prompt: str, *, timeout: int = 900) -> subprocess.CompletedProcess[str]:
+def run_cursor(repo_path: Path, prompt: str, *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
     # Prompt via stdin (agent accepts initial prompt on stdin with -p).
     return run(
         [
@@ -2056,7 +2228,7 @@ def run_cursor(repo_path: Path, prompt: str, *, timeout: int = 900) -> subproces
         ],
         cwd=repo_path,
         input_text=prompt,
-        timeout=timeout,
+        timeout=timeout or harness_timeout(),
     )
 
 
@@ -2070,7 +2242,7 @@ CLAUDE_EFFORT = "high"
 
 
 def run_muse(repo_path: Path, prompt: str, pointer_tail: str | None = None,
-             *, timeout: int = 900) -> subprocess.CompletedProcess[str]:
+             *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
     # Muse requires a positional prompt and does not read stdin; use a short
     # pointer to a prompt file (avoids E2BIG on large PR diffs).
     prompt_path = _write_prompt_file(repo_path, prompt)
@@ -2096,7 +2268,7 @@ def run_muse(repo_path: Path, prompt: str, pointer_tail: str | None = None,
                 pointer,
             ],
             cwd=repo_path,
-            timeout=timeout,
+            timeout=timeout or harness_timeout(),
         )
     finally:
         try:
@@ -2117,7 +2289,9 @@ def run_muse(repo_path: Path, prompt: str, pointer_tail: str | None = None,
 # (file edits auto-approved, terminal commands still denied). Do NOT add --disable-slash-commands:
 # agy 1.5.8 then ignores --mode ("--mode plan has no effect while slash command expansion is disabled").
 ANTIGRAVITY_MODEL = "gemini-4-hydrogen-medium"
-ANTIGRAVITY_PRINT_TIMEOUT = "870s"   # agy's own limit, just under run(timeout=900)
+def agy_print_timeout(timeout: int) -> str:
+    """agy's own --print-timeout, just under our hard subprocess timeout so agy can exit cleanly."""
+    return f"{max(1, timeout - 30 if timeout > 60 else timeout - 5 if timeout > 5 else timeout)}s"
 # --mode plan makes the agent explore with Bash, which headless mode soft-denies (→ empty
 # output). Session-only --settings (never saved) allow a small read-only command set
 # (prefix rules) and deny write_file; everything else stays denied. The review worktree is
@@ -2185,7 +2359,7 @@ def _agy_normalize(cp: subprocess.CompletedProcess[str]) -> subprocess.Completed
 
 
 def run_antigravity(repo_path: Path, prompt: str, pointer_tail: str | None = None,
-                    *, timeout: int = 900) -> subprocess.CompletedProcess[str]:
+                    *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
     prompt_path = _write_prompt_file(repo_path, prompt)
     pointer = (
         f"Read the file at {prompt_path} and follow its instructions exactly. "
@@ -2194,8 +2368,8 @@ def run_antigravity(repo_path: Path, prompt: str, pointer_tail: str | None = Non
            "Do not edit files. Print only the review body ending with VERDICT: APPROVE or VERDICT: REQUEST_CHANGES.")
         + AGY_READONLY_RULE
     )
-    print_timeout = (ANTIGRAVITY_PRINT_TIMEOUT if timeout >= 900
-                     else f"{max(1, timeout - 5 if timeout > 5 else timeout)}s")
+    timeout = timeout or harness_timeout()
+    print_timeout = agy_print_timeout(timeout)
     try:
         return _agy_normalize(run(
             ["agy", "-p", pointer,
@@ -2205,7 +2379,7 @@ def run_antigravity(repo_path: Path, prompt: str, pointer_tail: str | None = Non
              "--settings", ANTIGRAVITY_REVIEW_SETTINGS,
              "--print-timeout", print_timeout,
              "--output-format", "json"],
-            cwd=repo_path, input_text="", timeout=timeout,
+            cwd=repo_path, input_text="", timeout=timeout or harness_timeout(),
         ))
     finally:
         try:
@@ -2261,10 +2435,37 @@ def load_tiers(path: Path | None = None) -> dict[str, Any] | None:
     return data
 
 
+# Per-harness-call hard timeout. It is a hang guard, not a budget (Dec 16, 2026): deep reviews of big PRs
+# legitimately run past the old flat 900s, and a timeout throws the work away and restarts it on the next
+# harness. tiers.json → "harness_timeout_seconds": {"everyday": N, "deep": N} overrides these.
+DEFAULT_HARNESS_TIMEOUT = 3600                       # no tier active (tiers.json missing/disabled)
+DEFAULT_TIER_TIMEOUTS = {"everyday": 1800, "deep": 3600}
+_ACTIVE_TIMEOUT: int | None = None
+
+
+def harness_timeout() -> int:
+    """Seconds one harness call may run for the PR being worked on (see DEFAULT_TIER_TIMEOUTS)."""
+    return _ACTIVE_TIMEOUT or DEFAULT_HARNESS_TIMEOUT
+
+
+def tier_timeout(cfg: dict[str, Any] | None, tier: str | None) -> int | None:
+    if not tier:
+        return None
+    raw = ((cfg or {}).get("harness_timeout_seconds") or {})
+    val = raw.get(tier) if isinstance(raw, dict) else None
+    try:
+        if val is not None and int(val) > 0:
+            return int(val)
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_TIER_TIMEOUTS.get(tier)
+
+
 def set_active_tier(cfg: dict[str, Any] | None, tier: str | None) -> None:
-    global _ACTIVE_TIER
+    global _ACTIVE_TIER, _ACTIVE_TIMEOUT
     _ACTIVE_MODELS.clear()
     _ACTIVE_TIER = tier if (cfg and tier) else None
+    _ACTIVE_TIMEOUT = tier_timeout(cfg, tier) if (cfg and tier) else None
     if not cfg or not tier:
         return
     models = (cfg.get("tiers") or {}).get(tier) or {}
@@ -3127,7 +3328,11 @@ RUNNERS = {
 
 # Write-enabled variants used ONLY by the address-feedback (fix) path. They may edit
 # files in the PR worktree; they must not commit/push (the overseer does that).
-FIX_TIMEOUT = 1500
+FIX_TIMEOUT = 1500   # floor; the tier's harness timeout applies when it is longer
+
+
+def fix_timeout() -> int:
+    return max(FIX_TIMEOUT, harness_timeout())
 
 
 def run_claude_fix(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[str]:
@@ -3135,7 +3340,7 @@ def run_claude_fix(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[
         ["claude", "-p", *_model_args("claude"), "--effort", CLAUDE_EFFORT, "--permission-mode", "acceptEdits",
          "--allowedTools", "Read,Glob,Grep,Edit,Write,MultiEdit",
          "--output-format", "json"],
-        cwd=repo_path, input_text=prompt, timeout=FIX_TIMEOUT,
+        cwd=repo_path, input_text=prompt, timeout=fix_timeout(),
     )
 
 
@@ -3143,7 +3348,7 @@ def run_cursor_fix(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[
     # Default (agent) mode instead of --mode ask; --force so headless edits apply.
     return run(
         ["agent", "-p", *_model_args("cursor"), "--force", "--trust", "--workspace", str(repo_path), "--output-format", "json"],
-        cwd=repo_path, input_text=prompt, timeout=FIX_TIMEOUT,
+        cwd=repo_path, input_text=prompt, timeout=fix_timeout(),
     )
 
 
@@ -3160,7 +3365,7 @@ def run_muse_fix(repo_path: Path, prompt: str) -> subprocess.CompletedProcess[st
              # Pinned Nov 13, 2026 (Joe): fixes also run on muse-wonder-1.0.
              "--model", _tier_model("muse", MUSE_REVIEW_MODEL), "--reasoning-effort", MUSE_EFFORT,
              "--approval-mode", "never", "--disable-request-user-input", pointer],
-            cwd=repo_path, timeout=FIX_TIMEOUT,
+            cwd=repo_path, timeout=fix_timeout(),
         )
     finally:
         try:
@@ -3187,9 +3392,9 @@ def run_antigravity_fix(repo_path: Path, prompt: str) -> subprocess.CompletedPro
              "--model", _tier_model("antigravity", ANTIGRAVITY_MODEL),
              "--mode", "accept-edits", "--sandbox",
              "--settings", ANTIGRAVITY_FIX_SETTINGS,
-             "--print-timeout", f"{FIX_TIMEOUT - 30}s",
+             "--print-timeout", agy_print_timeout(fix_timeout()),
              "--output-format", "json"],
-            cwd=repo_path, input_text="", timeout=FIX_TIMEOUT,
+            cwd=repo_path, input_text="", timeout=fix_timeout(),
         ))
         if cp.returncode != 0 and not (cp.stdout or "").strip():
             # Output was lost (e.g. a denied command killed the turn) after edits may have
@@ -4018,13 +4223,14 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
             if not shutil.which(h.get("bin") or hid):
                 print(f"    ! {h.get('bin')} not on PATH; skipping {hid}", file=sys.stderr)
                 continue
-            print(f"    harness: {hid} model={_model_label(hid)} (in worktree, no CLI -w)")
+            print(f"    harness: {hid} model={_model_label(hid)} timeout={harness_timeout() // 60}m (in worktree, no CLI -w)")
             try:
                 # Always pass the worktree path — never the main checkout, never harness --worktree.
                 cp = runner(wt, prompt)
             except subprocess.TimeoutExpired:
                 _note_harness_result()
-                print(f"    ! {hid} timed out; trying next", file=sys.stderr)
+                print(f"    ! {hid} timed out after {harness_timeout() // 60} min (hang guard); trying next",
+                      file=sys.stderr)
                 continue
             except FileNotFoundError:
                 print(f"    ! {hid} missing; trying next", file=sys.stderr)
@@ -5309,8 +5515,17 @@ def run_dependabot(args: argparse.Namespace, entries: list[dict[str, Any]], logi
                     print(f"  skip PR #{pr['number']}: {pr['title']} → {why}")
                     tally["skipped"] = tally.get("skipped", 0) + 1
                     continue
+            plock = None if args.list_only else acquire_pr_lock(repo, int(pr["number"]))
+            if plock is None and not args.list_only:
+                print(f"  skip PR #{pr['number']}: {pr['title']} → another overseer run is working on it")
+                tally["skipped"] = tally.get("skipped", 0) + 1
+                continue
             print(f"  → PR #{pr['number']}: {pr['title']}")
-            outcome = triage_dependabot_one(entry, path, pr, login, harnesses_path, live, args.list_only)
+            try:
+                outcome = triage_dependabot_one(entry, path, pr, login, harnesses_path, live, args.list_only)
+            finally:
+                if plock is not None:
+                    plock.release()
             tally[outcome] = tally.get(outcome, 0) + 1
             record_summary(repo, int(pr["number"]), "dependabot", outcome)
             if outcome not in ("deferred", "listed"):
@@ -5359,10 +5574,10 @@ def main() -> int:
                              "(trailing /files, #fragment, ?query ok) or OWNER/REPO#N. Same as --repo R --pr N --force "
                              "plus: CI-pending defer and tier cache bypassed, drafts and Dependabot PRs allowed "
                              "(never merged), closed/merged refused, repos not in repos.json cloned to a cache and "
-                             "reviewed in review mode, and waits for the lock (see --no-wait)")
+                             "reviewed in review mode, and waits for that PR's lock if another run holds it (see --no-wait)")
     parser.add_argument("--url", dest="url_opt", default=None, metavar="PR_URL", help="Same as the positional PR_URL")
     parser.add_argument("--no-wait", action="store_true",
-                        help="Exit immediately if another overseer run holds the lock (URL runs otherwise wait up to 20 min)")
+                        help="URL run: give up at once if another overseer run is working on this PR (otherwise waits up to 20 min)")
     parser.add_argument("--repo", help="Only this owner/name (optional)")
     parser.add_argument("--pr", type=int, help="Only this PR number (requires --repo)")
     parser.add_argument("--dry-run", action="store_true", help="List matching PRs only")
@@ -5431,7 +5646,8 @@ def main() -> int:
     dep.add_argument("--list-only", action="store_true",
                      help="With --dependabot: list candidates, CI and gate only; no harness")
     dep.add_argument("--lock-wait", type=int, default=None,
-                     help="Seconds to wait for .overseer.lock (default: 0 normally, 1800 with --dependabot)")
+                     help="Seconds to wait for .overseer.lock in batch runs (default 1800 with --dependabot / "
+                          "--test-refactor), or for the PR's own lock in a URL run (default 1200)")
     args = parser.parse_args()
     global URL_RUN
     ref = args.url or args.url_opt
@@ -5477,29 +5693,33 @@ def main() -> int:
         parser.error("--dependabot --address-feedback (manual Dependabot fix) needs --repo and --pr, "
                      "and never --live (it pushes fix commits to the PR branch; --no-push to test)")
 
-    # Single-instance lock (cron + manual runs). Held for process lifetime.
+    # Locks (Dec 16, 2026): review loops and URL runs no longer take a global lock. Each PR is guarded by
+    # its own lock in the loop below (acquire_pr_lock), so parallel cron slots, URL runs and the comment
+    # trigger can work on different PRs at once and a long review blocks nothing else. Batch runs
+    # (--dependabot, --test-refactor, --sync-labels) still take .overseer.lock against each other.
     import fcntl
-    _lock_path = Path(__file__).resolve().parent / ".overseer.lock"
-    _lock_fh = _lock_path.open("w")
     import time
     lock_wait = args.lock_wait if args.lock_wait is not None else (
         0 if args.no_wait else 1800 if (args.dependabot or args.test_refactor) else 1200 if URL_RUN else 0)
-    deadline = time.monotonic() + max(0, lock_wait)
-    _announced = False
-    while True:
-        try:
-            fcntl.flock(_lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                print("pr-overseer already running (lock held); exiting")
-                return 1 if URL_RUN else 0
-            if not _announced:
-                print(f"another pr-overseer run holds the lock; waiting up to {lock_wait // 60} min "
-                      "(--no-wait to exit instead)...", flush=True)
-                _announced = True
-            time.sleep(15)
-    globals()["_OVERSEER_LOCK_FH"] = _lock_fh
+    if args.dependabot or args.test_refactor or args.sync_labels:
+        _lock_path = Path(__file__).resolve().parent / ".overseer.lock"
+        _lock_fh = _lock_path.open("w")
+        deadline = time.monotonic() + max(0, lock_wait)
+        _announced = False
+        while True:
+            try:
+                fcntl.flock(_lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    print("pr-overseer batch run already running (lock held); exiting")
+                    return 0
+                if not _announced:
+                    print(f"another pr-overseer batch run holds the lock; waiting up to {lock_wait // 60} min "
+                          "(--no-wait to exit instead)...", flush=True)
+                    _announced = True
+                time.sleep(15)
+        globals()["_OVERSEER_LOCK_FH"] = _lock_fh
     attempts = 0
 
     class _Tee:
@@ -5586,7 +5806,11 @@ def main() -> int:
     saved: list[str] = []
     seen_this_run: set[tuple[str, int]] = set()
     url_failed = False
+    pr_lock: PrLock | None = None   # this run's lock on the PR it is handling (released per PR)
     for entry in entries:
+        if pr_lock is not None:
+            pr_lock.release()
+            pr_lock = None
         if args.max_reviews is not None and attempts >= args.max_reviews:
             print(f"\n(max-reviews {args.max_reviews} reached; stopping)")
             break
@@ -5637,11 +5861,28 @@ def main() -> int:
                       f"→ Dependabot PR excluded from review loop (use --dependabot)")
                 continue
             key = (repo.lower(), int(pr["number"]))
+            if pr_lock is not None:
+                pr_lock.release()
+                pr_lock = None
             if key in seen_this_run:
                 print(f"  skip PR #{pr['number']}: already handled earlier in this run")
                 continue
             seen_this_run.add(key)
             num = int(pr["number"])
+            if not args.dry_run:
+                pr_lock = acquire_pr_lock(repo, num, wait_s=lock_wait if URL_RUN else 0,
+                                       announce=lambda m: print(f"  {m}", flush=True))
+                if pr_lock is None:
+                    # Quiet (no "!"): another slot / URL run is on it; it'll be looked at again next tick.
+                    print(f"  skip PR #{num}: {pr['title']} → another overseer run is working on it")
+                    if URL_RUN:
+                        url_failed = True
+                    continue
+                recent = None if args.force else pr_lock_recently_done(pr_lock)
+                if recent is not None:
+                    print(f"  skip PR #{num}: {pr['title']} → another overseer run finished it "
+                          f"{int(recent)}s ago")
+                    continue
             own_self = mode == "self_review" and pr_author(pr).lower() == login.lower()
             action, st = "review", None
             if own_self:
@@ -5844,6 +6085,9 @@ def main() -> int:
                 saved.append(str(out))
             harness_data = load_json(harnesses_path)
 
+    if pr_lock is not None:
+        pr_lock.release()
+        pr_lock = None
     print("\nDone.")
     if saved:
         print("Reviews written:")

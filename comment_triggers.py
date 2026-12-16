@@ -39,12 +39,12 @@ FIRST_RUN_LOOKBACK = timedelta(minutes=30)
 OVERLAP = timedelta(minutes=2)          # re-scan a little before the last tick (clock skew, API lag)
 MAX_COMMENT_AGE = timedelta(days=1)     # an edit to an old comment never re-triggers
 HANDLED_RETENTION = timedelta(days=7)
-REVIEW_TIMEOUT = 3 * 60 * 60            # review.py waits up to 20 min for the lock, then runs harnesses
+REVIEW_TIMEOUT = None                   # no cap: review.py bounds each harness call itself (per-tier hang guard)
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
 
-def _run(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
+def _run(cmd: list[str], timeout: int | None = 120) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as e:
