@@ -3327,7 +3327,8 @@ def review_request_events(repo: str, number: int, login: str) -> list[str] | Non
 
 
 def rereview_reason(repo: str, number: int, login: str, data: dict[str, Any],
-                    mine: list[dict[str, Any]]) -> tuple[str | None, str | None]:
+                    mine: list[dict[str, Any]],
+                    triggers: list[str | None] | None = None) -> tuple[str | None, str | None]:
     """Decide whether a PR login already reviewed deserves another review.
 
     -> (rereview_why, skip_why); at most one is set. (None, None) is never returned for a PR that has
@@ -3350,6 +3351,8 @@ def rereview_reason(repo: str, number: int, login: str, data: dict[str, Any],
             return None, "could not check review-request events; skipping to avoid a duplicate"
         newer = [e for e in evs if last_at and (_parse_ts(e) or last_at) > last_at]
         if newer:
+            if triggers is not None:
+                triggers.append(max(newer))
             return (f"re-review: re-requested after your last review ({state} {last.get('submittedAt') or '?'}; "
                     f"re-requested {max(newer)})"), None
     # (b) new commits after a CHANGES_REQUESTED review
@@ -3365,6 +3368,10 @@ def rereview_reason(repo: str, number: int, login: str, data: dict[str, Any],
         elif last_at:
             new_n = len([k for k in commits if (_parse_ts(k.get("committedDate")) or last_at) > last_at])
         if new_n:
+            if triggers is not None:
+                dated = [k.get("committedDate") for k in commits if k.get("committedDate")]
+                triggers.append(max(dated, key=lambda d: _parse_ts(d) or datetime.min.replace(tzinfo=timezone.utc))
+                                if dated else None)
             return (f"re-review: {new_n} new commit(s) since your CHANGES_REQUESTED "
                     f"({last.get('submittedAt') or '?'})"), None
     return None, None
@@ -3372,7 +3379,8 @@ def rereview_reason(repo: str, number: int, login: str, data: dict[str, Any],
 
 def existing_review_by(repo: str, number: int, login: str,
                        markers: tuple[str, ...] = (SELF_REVIEW_MARKER,),
-                       rereview: bool = False, notes: list[str] | None = None) -> str | None:
+                       rereview: bool = False, notes: list[str] | None = None,
+                       triggers: list[str | None] | None = None) -> str | None:
     """Return a human reason if login already reviewed this PR, else None.
 
     Fails CLOSED: if gh can't tell us, return a reason so we skip rather than
@@ -3401,7 +3409,7 @@ def existing_review_by(repo: str, number: int, login: str,
             if _who(r) == login_l and (r.get("state") or "").upper() != "PENDING"]
     if mine:
         if rereview:
-            why_re, why_skip = rereview_reason(repo, number, login, data, mine)
+            why_re, why_skip = rereview_reason(repo, number, login, data, mine, triggers)
             if why_skip:
                 return why_skip
             if why_re:
@@ -3579,6 +3587,39 @@ def withheld_human_review_by(repo: str, number: int) -> str | None:
         when = rec.get("at") or "?"
         verdict = rec.get("verdict") or "?"
         return f"review withheld for human review ({verdict}, {when}; {mpath.name})"
+    return None
+
+
+def held_marker_record(repo: str, number: int) -> dict[str, Any] | None:
+    """The active (withheld, not cleared) HUMAN-PR-N.json record, else None."""
+    mpath = human_marker_path(repo, number)
+    if not mpath.is_file():
+        return None
+    try:
+        rec = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(rec, dict) and rec.get("review_withheld") and not rec.get("cleared_at"):
+        return rec
+    return None
+
+
+def held_marker_bypassed(repo: str, number: int, trigger: str | None) -> str | None:
+    """When the re-review rule fired, should an active held-for-human marker be ignored?
+
+    A withheld re-review posts nothing on GitHub, so the re-request / new commits stay "newer" than
+    Joe's last review on every later tick. The marker is rewritten with a fresh at-time when that
+    re-review is withheld, so the marker only yields when the trigger (re-request event, or newest
+    commit) is NEWER than the marker. Otherwise it keeps blocking (no loop).
+    -> bypass note, or None (marker still blocks, or no active marker).
+    """
+    rec = held_marker_record(repo, number)
+    if rec is None:
+        return None
+    m_at = _parse_ts(rec.get("at"))
+    t_at = _parse_ts(trigger) if trigger else None
+    if m_at and t_at and t_at > m_at:
+        return "overrides held human-review marker from " + str(rec.get("at"))
     return None
 
 
@@ -5644,8 +5685,17 @@ def main() -> int:
                 continue
             elif not args.force:
                 re_notes: list[str] = []
-                why = existing_review_by(repo, num, login, rereview=True, notes=re_notes) \
-                    or withheld_human_review_by(repo, num)
+                re_triggers: list[str | None] = []
+                why = existing_review_by(repo, num, login, rereview=True, notes=re_notes,
+                                         triggers=re_triggers)
+                if not why:
+                    held = withheld_human_review_by(repo, num)
+                    if held and re_notes:
+                        bypass = held_marker_bypassed(repo, num, re_triggers[0] if re_triggers else None)
+                        if bypass:
+                            re_notes[0] = f"{re_notes[0]} ({bypass})"
+                            held = None
+                    why = held
                 if why:
                     # Quiet: no leading "!" so cron-run.sh doesn't log idle skips.
                     print(f"  skip PR #{pr['number']} by {pr_author(pr) or '?'}: {pr['title']} → {why}")

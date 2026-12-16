@@ -196,9 +196,120 @@ class Caller(unittest.TestCase):
     """The review-mode loop prints a re-review line, then proceeds; --force and plain skips unchanged."""
     def test_review_loop_source_wires_rereview(self):
         src = (HERE / "review.py").read_text()
-        self.assertIn("existing_review_by(repo, num, login, rereview=True, notes=re_notes)", src)
+        self.assertIn("existing_review_by(repo, num, login, rereview=True, notes=re_notes,", src)
+        self.assertIn("held_marker_bypassed(repo, num", src)
         # dependabot + self_review own-PR paths keep the one-shot gate
         self.assertIn("markers=(SELF_REVIEW_MARKER, DEPENDABOT_MARKER))", src)
+
+
+# --- Held human-review marker vs re-reviews (2026-12-16) -------------------------------------------
+import tempfile
+
+
+def held_gate(data, events=None, marker_at=None, fail=(), cleared=False):
+    """Mirror of the review-loop gate: existing_review_by(rereview) then the held marker.
+    -> ("skip", reason) or ("review", note or None)."""
+    fake, _ = router(data, events, fail)
+    notes, triggers = [], []
+    with mock.patch.object(rv, "run", side_effect=fake):
+        why = rv.existing_review_by("o/r", 7, ME, rereview=True, notes=notes, triggers=triggers)
+        if not why:
+            held = rv.withheld_human_review_by("o/r", 7)
+            if held and notes:
+                bypass = rv.held_marker_bypassed("o/r", 7, triggers[0] if triggers else None)
+                if bypass:
+                    notes[0] = notes[0] + " (" + bypass + ")"
+                    held = None
+            why = held
+    if why:
+        return "skip", why
+    return "review", (notes[0] if notes else None)
+
+
+class HeldMarker(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(rv, "FALLBACK_REVIEWS", Path(self.tmp.name)); p.start(); self.addCleanup(p.stop)
+
+    def marker(self, at, cleared=False):
+        m = rv.human_marker_path("o/r", 7); m.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"review_withheld": True, "verdict": "REQUEST_CHANGES", "at": at}
+        if cleared:
+            rec["cleared_at"] = "2026-12-16T00:00:00Z"
+        m.write_text(json.dumps(rec))
+
+    def rerequested(self):
+        # Joe requested changes 12-14 15:11Z; re-requested 12-14 15:41Z; still requested.
+        d = view([review("CHANGES_REQUESTED", "2026-12-14T15:11:27Z", oid="r1")], requests=[ME], head="r1",
+                 commits=[commit("r1")])
+        return d, [("2026-12-11T14:42:45Z", ME), ("2026-12-14T15:41:56Z", ME)]
+
+    def test_rerequest_with_older_marker_reviews(self):
+        d, ev = self.rerequested()
+        self.marker("2026-12-11T14:56:05Z")
+        act, note = held_gate(d, ev)
+        self.assertEqual(act, "review", note)
+        self.assertIn("re-requested after your last review", note)
+        self.assertIn("overrides held human-review marker from 2026-12-11T14:56:05Z", note)
+
+    def test_changes_requested_new_commits_with_older_marker_reviews(self):
+        d = view([review("CHANGES_REQUESTED", "2026-12-14T15:11:27Z", oid="r1")], head="h2",
+                 commits=[commit("r1", "2026-12-14T10:00:00Z"), commit("h2", "2026-12-15T12:12:29Z")])
+        self.marker("2026-12-11T14:56:05Z")
+        act, note = held_gate(d)
+        self.assertEqual(act, "review", note)
+        self.assertIn("new commit(s) since your CHANGES_REQUESTED", note)
+        self.assertIn("overrides held human-review marker", note)
+
+    def test_marker_newer_than_rerequest_skips_no_loop(self):
+        # The re-review ran and was withheld again: marker rewritten after the re-request.
+        d, ev = self.rerequested()
+        self.marker("2026-12-15T18:56:48Z")
+        act, why = held_gate(d, ev)
+        self.assertEqual(act, "skip", why)
+        self.assertIn("review withheld for human review", why)
+
+    def test_marker_older_than_joes_manual_review_plus_newer_rerequest_reviews(self):
+        # Marker 12-11 (withheld), Joe reviewed by hand 12-14 15:11, re-requested 12-14 15:41.
+        d, ev = self.rerequested()
+        self.marker("2026-12-11T14:56:05Z")
+        act, note = held_gate(d, ev)
+        self.assertEqual(act, "review", note)
+
+    def test_marker_without_rerequest_or_new_commits_skips(self):
+        d = view([review("CHANGES_REQUESTED", "2026-12-14T15:11:27Z", oid="r1")], head="r1", commits=[commit("r1")])
+        self.marker("2026-12-11T14:56:05Z")
+        act, why = held_gate(d)
+        self.assertEqual(act, "skip", why)
+        self.assertIn("already has your review", why)
+        # no review by Joe at all, but withheld earlier: marker still blocks
+        self.marker("2026-12-15T18:56:48Z")
+        act, why = held_gate(view([], requests=[ME]))
+        self.assertEqual(act, "skip", why)
+        self.assertIn("review withheld for human review", why)
+
+    def test_gh_failure_skips(self):
+        d, ev = self.rerequested()
+        self.marker("2026-12-11T14:56:05Z")
+        act, why = held_gate(d, ev, fail=("view",))
+        self.assertEqual(act, "skip", why)
+        self.assertIn("could not check existing reviews", why)
+        act, why = held_gate(d, None)       # events lookup fails
+        self.assertEqual(act, "skip", why)
+        self.assertIn("skipping to avoid a duplicate", why)
+
+    def test_cleared_marker_does_not_block(self):
+        d, ev = self.rerequested()
+        self.marker("2026-12-15T18:56:48Z", cleared=True)
+        act, note = held_gate(d, ev)
+        self.assertEqual(act, "review", note)
+        self.assertNotIn("overrides", note)
+
+    def test_marker_with_unparseable_time_still_blocks(self):
+        d, ev = self.rerequested()
+        self.marker("?")
+        act, why = held_gate(d, ev)
+        self.assertEqual(act, "skip", why)
 
 
 if __name__ == "__main__":
