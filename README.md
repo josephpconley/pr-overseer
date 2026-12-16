@@ -356,20 +356,24 @@ Tests: `python3 test_comment_triggers.py`.
 
 ## PR state labels (added 2026-11-18)
 
-Each PR carries at most one of these labels, so its basic state is visible on GitHub. The names are neutral (nothing
-mentions the overseer, in line with the no-self-mention rule), share the `review: ` prefix and are created on demand
+Each PR carries at most one of these labels, so its basic state is visible on GitHub. They share the `overseer: ` prefix
+(renamed from `review: ` on 2026-12-16; a label is not an @mention, so nobody is notified) and are created on demand
 (`gh label create --force`, once per repo per run).
 
 | Label | Set when |
 |---|---|
-| `review: in progress` | a review has started (after the CI-pending defer and the worktree setup). If the review is deferred or fails, it is removed and the previous state label is put back |
-| `review: approved` | the review verdict is APPROVE and nothing is flagged or held |
-| `review: changes requested` | the review verdict is REQUEST_CHANGES |
-| `review: needs human` | the PR was flagged for human review (withheld for other authors, or soft approval / merge held on own PRs, or test-refactor hold) |
-| `review: fixing` | the address-feedback fix was pushed; the next tick re-reviews it |
-| `review: fix limit reached` | automatic fixing gave up (`max_fix_attempts` used, or the fix said NO_CHANGES / CANNOT_FIX) |
+| `overseer: in progress` | a review has started (after the CI-pending defer and the worktree setup). If the review is deferred or fails, it is removed and the previous state label is put back |
+| `overseer: approved` | the review verdict is APPROVE and nothing is flagged or held |
+| `overseer: changes requested` | the review verdict is REQUEST_CHANGES |
+| `overseer: needs human` | the PR was flagged for human review (withheld for other authors, or soft approval / merge held on own PRs, or test-refactor hold) |
+| `overseer: fixing` | the address-feedback fix was pushed; the next tick re-reviews it |
+| `overseer: fix limit reached` | automatic fixing gave up (`max_fix_attempts` used, or the fix said NO_CHANGES / CANNOT_FIX) |
 
-Setting a state removes the other `review: ` labels (add first, then remove) and never touches other labels. Labels use the REST
+Setting a state removes the other `overseer: ` labels (add first, then remove) and never touches other labels.
+**Old `review: …` labels** from before the rename still count as state labels: setting any state removes them (so each PR
+moves to the new name on its next state change, even when the state is the same), and an aborted review puts the
+previous state back under its new `overseer: ` name. `--sync-labels --live` migrates every open PR whose state it can derive from its history. The old
+label definitions stay in each repo until deleted (`gh label delete "review: approved" --repo R`, etc.). Labels use the REST
 API (`gh api repos/R/issues/N/labels`). Any label failure is a warning (`! labels: …`) and never blocks a review, fix or merge. Dependabot PRs are never labeled
 (the Dependabot path doesn't use labels at all). `needs-human-review` is the older, separate flag and is unchanged.
 

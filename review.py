@@ -3875,19 +3875,35 @@ def write_review(repo_path: Path, repo: str, pr: dict[str, Any], harness_id: str
 
 
 # --- PR state labels (added 2026-11-18, Joe) -------------------------------------------
-# One mutually exclusive "review: …" label per PR describing its basic state. Neutral names (no mention
-# of the overseer). Config: repos.json top-level "labels" (default for all repos) and per-repo "labels";
+# One mutually exclusive "overseer: …" label per PR describing its basic state (renamed from "review: …"
+# on 2026-12-16; the old names are still recognised, see LEGACY_STATE_PREFIX). Config: repos.json top-level "labels" (default for all repos) and per-repo "labels";
 # either false disables it. Dependabot PRs are never labeled. A label failure is only a warning: it
 # never blocks or fails a review, fix or merge. See README "PR state labels".
 STATE_LABELS: dict[str, tuple[str, str, str]] = {
-    "in_progress": ("review: in progress", "fbca04", "A review is running"),
-    "approved": ("review: approved", "0e8a16", "Latest review found no blocking issues"),
-    "changes_requested": ("review: changes requested", "d93f0b", "Latest review found blocking issues"),
-    "needs_human": ("review: needs human", "5319e7", "Needs a human approval or release before it can merge"),
-    "fixing": ("review: fixing", "1d76db", "A fix for the review feedback was pushed; awaiting re-review"),
-    "fix_limit": ("review: fix limit reached", "b60205", "Automatic fixing gave up; needs a manual fix"),
+    "in_progress": ("overseer: in progress", "fbca04", "A review is running"),
+    "approved": ("overseer: approved", "0e8a16", "Latest review found no blocking issues"),
+    "changes_requested": ("overseer: changes requested", "d93f0b", "Latest review found blocking issues"),
+    "needs_human": ("overseer: needs human", "5319e7", "Needs a human approval or release before it can merge"),
+    "fixing": ("overseer: fixing", "1d76db", "A fix for the review feedback was pushed; awaiting re-review"),
+    "fix_limit": ("overseer: fix limit reached", "b60205", "Automatic fixing gave up; needs a manual fix"),
 }
 _STATE_NAME_TO_KEY = {v[0].lower(): k for k, v in STATE_LABELS.items()}
+# Labels set before the 2026-12-16 rename ("review: approved", ...) count as state labels too: they are
+# removed whenever a PR's state is set (so PRs migrate on their next state change), and an aborted
+# review restores the state under its new name.
+LEGACY_STATE_PREFIX = "review: "
+_STATE_NAME_TO_KEY.update({LEGACY_STATE_PREFIX + v[0].split(": ", 1)[1].lower(): k
+                           for k, v in STATE_LABELS.items()})
+
+
+def is_state_label(name: str) -> bool:
+    return name.lower() in _STATE_NAME_TO_KEY
+
+
+def canonical_state_label(name: str) -> str:
+    """Current name for a state label (maps a legacy "review: …" name to its "overseer: …" name)."""
+    key = _STATE_NAME_TO_KEY.get(name.lower())
+    return STATE_LABELS[key][0] if key else name
 _LABELS_ON: set[str] = set()                 # repos (lowercase) with labels enabled this run
 _LABELS_ENSURED: set[tuple[str, str]] = set()   # (repo, state) labels already created this run
 
@@ -3964,7 +3980,7 @@ def plan_state_change(current: list[str], state: str) -> tuple[list[str], list[s
     """→ (labels to add, state labels to remove) so that exactly STATE_LABELS[state] remains.
     Non-state labels are never touched."""
     target = STATE_LABELS[state][0]
-    present = [n for n in current if n.lower() in _STATE_NAME_TO_KEY]
+    present = [n for n in current if is_state_label(n)]
     add = [] if target.lower() in {n.lower() for n in present} else [target]
     remove = [n for n in present if n.lower() != target.lower()]
     return add, remove
@@ -3983,7 +3999,7 @@ def set_pr_state(repo: str, number: int, state: str) -> list[str] | None:
         names, data = got
         if is_dependabot_pr(data):
             return None
-        prev = [n for n in names if n.lower() in _STATE_NAME_TO_KEY]
+        prev = [n for n in names if is_state_label(n)]
         add, remove = plan_state_change(names, state)
         if not add and not remove:
             return prev
@@ -4003,13 +4019,18 @@ def restore_pr_state(repo: str, number: int, prev: list[str] | None) -> None:
     if prev is None or not labels_active(repo):
         return
     try:
-        ip = STATE_LABELS["in_progress"][0]
         got = _read_pr_labels(repo, number)
         if got is None:
             return
         have = {n.lower() for n in got[0]}
-        add = [n for n in prev if n.lower() not in have]
-        remove = [n for n in got[0] if n.lower() == ip.lower()]
+        restore = list(dict.fromkeys(canonical_state_label(n) for n in prev))
+        add = [n for n in restore if n.lower() not in have]
+        for n in add:   # create with the right color/description; adding still works if this fails
+            _ensure_state_label(repo, _STATE_NAME_TO_KEY[n.lower()])
+        keep = {n.lower() for n in restore}
+        # Drop "in progress" (new or legacy name) and any legacy label whose state was just re-added.
+        remove = [n for n in got[0] if is_state_label(n) and n.lower() not in keep
+                  and (_STATE_NAME_TO_KEY[n.lower()] == "in_progress" or n.lower().startswith(LEGACY_STATE_PREFIX))]
         if add or remove:
             _apply_labels(repo, number, add, remove)
     except Exception as e:  # noqa: BLE001
@@ -4097,7 +4118,7 @@ def run_sync_labels(args: argparse.Namespace, entries: list[dict[str, Any]], rep
                 continue
             shown += 1
             changes += 1
-            cur = [n for n in got[0] if n.lower() in _STATE_NAME_TO_KEY]
+            cur = [n for n in got[0] if is_state_label(n)]
             print(f"  #{num} {_one_line(str(p.get('title')), 60)}: {', '.join(cur) or '(no state label)'} "
                   f"→ {STATE_LABELS[state][0]}  [{why}]")
             if live:
