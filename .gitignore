@@ -31,6 +31,7 @@ logs/
 reviews/
 .reviews*
 *.lock
+locks/
 __pycache__/
 *.bak*
 .env*

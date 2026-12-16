@@ -469,10 +469,15 @@ def gather_ci(repo: str, branch: str, cfg: dict[str, Any]) -> dict[str, Any]:
 
 # --- local worktree + suite detection ------------------------------------------------
 def worktree_path(repo_path: Path) -> Path:
-    return (repo_path.parent / ".reviews-wt" / "TESTREFACTOR").resolve()
+    return (repo_path.parent / ".reviews-wt" / repo_path.name / "TESTREFACTOR").resolve()
 
 
 def create_worktree(repo_path: Path, branch: str) -> tuple[Path, str]:
+    with rv.repo_git_lock(repo_path):   # review runs fetch / add worktrees in this clone in parallel
+        return _create_worktree(repo_path, branch)
+
+
+def _create_worktree(repo_path: Path, branch: str) -> tuple[Path, str]:
     wt = worktree_path(repo_path)
     rv.remove_worktree(repo_path, wt)
     f = rv.run(["git", "fetch", "--force", "origin", f"{branch}:refs/remotes/origin/{branch}"], cwd=repo_path,

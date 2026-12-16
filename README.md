@@ -10,11 +10,11 @@
 | Review mirrors | `~/workspace/ai/pr-overseer/reviews/<owner>__<repo>/PR-<N>.md` (Dependabot triage: `DEPENDABOT-PR-<N>.md`) |
 | Logs | `~/workspace/ai/pr-overseer/logs/` — cron output in `logs/cron.log`; tick health in `logs/health.json`; per-run logs via `--log logs/<name>.log` |
 | Usage log + weekly stats | `logs/reviews.jsonl` (one line per harness attempt, written by `review.py`) and `stats.py` (see "Usage log and weekly stats" below) |
-| Cron | `crontab -e` (weekdays every 15 min 5am–9pm, plus 10pm; comment trigger every 2 min, see "Comment trigger") |
+| Cron | `crontab -e` (review loop every 10 min 5am–11pm in up to 2 parallel slots, see "Scheduling, locks and timeouts"; comment trigger every 2 min, see "Comment trigger") |
 | Weekly test-suite refactor | `testrefactor.py` via `pr-overseer-review --test-refactor` (cron Sunday 9pm `test-refactor-run.sh`, log `logs/test-refactor.log`; see "Weekly test-suite review" below) |
 
 Run: `pr-overseer-review` (or `cd ~/workspace/ai/pr-overseer && ./review.py`); `--dry-run` to list only. Dependabot: `pr-overseer-review --dependabot` (dry-run unless `--live`).
-PR worktrees are temporary, under each clone's sibling `.reviews-wt/`.
+PR worktrees are temporary, under each clone's sibling `.reviews-wt/<clone>/`.
 
 ---
 
@@ -27,7 +27,7 @@ cooldown + failover on quota-like errors.
 **Models now come from `tiers.json` per PR tier (see "Model tiers" below).** Fallback pins when a tier has no entry / tiers.json is missing: Muse → `muse-wonder-1.0` (`MUSE_REVIEW_MODEL`), Antigravity → `gemini-4-hydrogen-medium` (`ANTIGRAVITY_MODEL`, Gemini 4 Hydrogen, pinned Nov 13, 2026). Cursor → `grok-4.7-high`, Claude → `claude-opus-5-5` (`_FALLBACK_MODELS`).
 
 **Antigravity flags** (prompt must be the argument right after `-p`, stdin is ignored, so a prompt-file pointer is used like Muse):
-- review: `agy -p <pointer> --model gemini-4-hydrogen-medium --mode plan --sandbox --settings <session-only JSON> --print-timeout 870s --output-format text`. The session-only settings allow only read-only git/text inspection commands (`_AGY_READONLY_CMDS`: `git diff/log/show/status/grep/blame/ls-files/rev-parse/cat-file/merge-base/rev-list/ls-tree/merge-tree/for-each-ref/…`, `cat`, `head`, `tail`, `ls`, `grep`, `rg`, `wc`, `find`, `sed -n`, `tree`, `file`, `stat`, `diff`, `cut`, `tr`, `jq`, `sort`, `uniq`, `nl`, etc.) and deny `write_file(*)` and `edit_file(*)`; no `--dangerously-skip-permissions`, so anything else is auto-denied in headless mode. Don't add `--disable-slash-commands` (agy then ignores `--mode`).
+- review: `agy -p <pointer> --model gemini-4-hydrogen-medium --mode plan --sandbox --settings <session-only JSON> --print-timeout <harness timeout − 30s> --output-format text`. The session-only settings allow only read-only git/text inspection commands (`_AGY_READONLY_CMDS`: `git diff/log/show/status/grep/blame/ls-files/rev-parse/cat-file/merge-base/rev-list/ls-tree/merge-tree/for-each-ref/…`, `cat`, `head`, `tail`, `ls`, `grep`, `rg`, `wc`, `find`, `sed -n`, `tree`, `file`, `stat`, `diff`, `cut`, `tr`, `jq`, `sort`, `uniq`, `nl`, etc.) and deny `write_file(*)` and `edit_file(*)`; no `--dangerously-skip-permissions`, so anything else is auto-denied in headless mode. Don't add `--disable-slash-commands` (agy then ignores `--mode`).
 - fix: same but `--mode accept-edits` (file edits auto-approved; tests/builds/other commands denied).
 - agy exits 0 with empty stdout when a denied tool kills the turn (`jetski: no output produced …`); `_agy_normalize()` turns that (and any permission-denial abort) into exit 1 + empty stdout so the chain cleanly fails over to the next harness (the fix runner also resets the throwaway worktree first). When `gh pr diff` fails on oversized PRs (>20k lines), `fetch_pr_diff()` falls back to a local `git diff --stat` + `git diff <base>...HEAD` inside the worktree so harnesses receive the diff directly.
 
@@ -47,7 +47,7 @@ cooldown + failover on quota-like errors.
   `CLAUDE.md → AGENTS.md` symlink is read once), plus the nearest nested `AGENTS.md` / `CLAUDE.md` above each file in
   the PR diff (monorepo packages). Pure `@AGENTS.md` pointers, overseer stubs and symlinks escaping the worktree are
   skipped; nested guides are capped at 8 files / 24k chars total.
-- Checks out each PR head into `../.reviews-wt/PR-<N>` (explicit `git worktree add`),
+- Checks out each PR head into `../.reviews-wt/<clone>/PR-<N>` (explicit `git worktree add`),
   runs the harness read-only there (no Claude/Cursor/Muse/Antigravity `-w` flags), then removes the worktree.
 
 ## Usage
@@ -295,7 +295,7 @@ pr-overseer-review https://github.com/OWNER/REPO/pull/123            # positiona
 pr-overseer-review --url https://github.com/OWNER/REPO/pull/123/files # --url works too
 pr-overseer-review OWNER/REPO#123                                     # shorthand
 pr-overseer-review --dry-run <url>                                    # preview, changes nothing
-pr-overseer-review --no-wait <url>                                    # exit if cron holds the lock
+pr-overseer-review --no-wait <url>                                    # exit if another run is on this PR
 ```
 
 A trailing `/files`, `/commits/<sha>`, `#issuecomment-…` or `?query` is fine. Non-github hosts and malformed refs are rejected
@@ -314,7 +314,7 @@ anything else: a normal review, never a merge). Labels are set as usual.
 | Dependabot PR | skipped | reviewed, **never merged** by this path |
 | closed / merged PR | reviewed | **refused** (exit 1) |
 | repo not in `repos.json` | error | cloned with `gh repo clone` into `~/.cache/pr-overseer/clones/<owner>__<repo>` and reviewed in `review` mode (never merges); `--dry-run` only says it would clone |
-| another run holds the lock | exits (0) | waits up to 20 min, printing a message (`--no-wait` exits with 1; `--lock-wait N` overrides) |
+| another run is working on this PR (its per-PR lock) | skips that PR | waits up to 20 min, printing a message (`--no-wait` exits with 1; `--lock-wait N` overrides) |
 | exit code | 0 | 1 if no review was produced (closed PR, no harness available, lock timeout, review failed) |
 
 Unchanged: harness order, cooldown failover and the "never review with the model that made the latest commit" rule still apply
@@ -329,8 +329,9 @@ repo's `review_mode` merge policy). Progress shows as reactions on your comment:
 or 😕 on failure (or when the PR is closed/merged).
 
 - **Cron:** `*/2 * * * * /home/jconley/pr-overseer/comment-trigger-run.sh`, every day. It has its own lock
-  (`.comment-trigger.lock`), so a long review makes later ticks skip rather than pile up. The review itself waits up
-  to 20 min for the main overseer lock. Output goes to `logs/cron.log` only when a tick did something.
+  (`.comment-trigger.lock`), so a long review makes later ticks skip rather than pile up. The review itself runs
+  alongside cron reviews; it only waits (up to 20 min) if a cron slot is reviewing that same PR. It has no overall
+  time limit. Output goes to `logs/cron.log` only when a tick did something.
 - **How it finds comments:** `GET /repos/R/issues/comments?since=<last tick − 2 min>` per repo (PR conversation
   comments only; inline review comments and review bodies don't trigger). Search isn't used: it tokenizes `/overseer`,
   lags new comments and is capped at 30 req/min. About 20 repos × 30 ticks/h ≈ 600 core API calls/h.
@@ -410,7 +411,7 @@ A top-level `test_refactor_defaults` object applies to every opted-in repo (see
    from the logs of the latest green runs (vitest file + slow-test lines, jest `PASS (x s)`, pytest
    `--durations`). JUnit XML artifacts (names like junit / test-results / test-report) are used when a
    workflow uploads them.
-2. **Local run** in a throwaway worktree at `origin/<default>` (`../.reviews-wt/TESTREFACTOR`, removed after):
+2. **Local run** in a throwaway worktree at `origin/<default>` (`../.reviews-wt/<clone>/TESTREFACTOR`, removed after):
    deps installed from the lockfile (`pnpm install --frozen-lockfile --prefer-offline` etc.), then each
    suite with per-test durations — vitest/jest JSON reporter per package, pytest JUnit XML (+ pytest-cov
    contexts if installed), or `node test/x.js` scripts timed one by one. Failing files are re-run once:
@@ -513,8 +514,35 @@ Every merge (self_review APPROVE and Dependabot SAFE_MERGE) goes through `admin_
 - `--dry-run` prints the live gate result for each self_review merge candidate, or `comment only, no merge (merge_on_approve=false)` when merging is disabled. Added 2026-11-04 after a self_review PR was admin-merged with a failing CI check.
 `--dry-run` prints each repo's mode and what would happen per PR.
 
+## Scheduling, locks and timeouts (changed 2026-12-16)
+
+Reviews are scheduled so that a review, once started, runs as long as it needs to and never blocks reviews of other PRs.
+
+- **Parallel cron slots.** `cron-run.sh` (every 10 min) takes the first free slot lock, `.cron-slot-<i>.lock`, out of
+  `OVERSEER_SLOTS` (default **2**), and runs the normal review loop (`--max-reviews 3`) in it. When every slot is busy
+  the tick exits silently. A long deep review only holds its own slot; the next tick starts a loop in the other slot.
+- **Per-PR locks** (`locks/PR-<owner>__<repo>-<N>.lock`, gitignored). Every review loop, URL run, comment-trigger
+  run and Dependabot triage takes the PR's lock before its gate checks and holds it through the review / fix. A loop
+  that finds the lock held skips the PR (`skip PR #N: … → another overseer run is working on it`, no `!`); a URL run
+  waits for it (see above). A loop also skips a PR another run released less than 3 min ago (GitHub can take a moment
+  to list the new review). `--force` and URL runs ignore that guard. These are `flock` locks, so the kernel releases
+  them on any exit (crash, SIGKILL, reboot) and there are no stale locks to clean up.
+- **No global lock for reviews.** `.overseer.lock` is now only taken by the batch runs (`--dependabot`,
+  `--test-refactor`, `--sync-labels`), against each other. They run alongside the review loops.
+- **Shared state is safe to write in parallel.** `git fetch` / `worktree add` / `remove` / `prune` on a clone run under
+  a per-clone lock (`locks/git-<path>.lock`, held for seconds). harnesses.json cooldown / auth-alert writes re-read the
+  file under a lock and merge in only that harness's keys, so two runs hitting quota at once don't lose an update
+  (and hand edits made in between survive). Worktrees live in `../.reviews-wt/<clone>/PR-<N>`, since several clones
+  share a parent dir and their PR numbers overlap.
+- **Harness timeouts only catch hangs.** Each harness call gets a per-tier hard timeout instead of the old flat 900s
+  (which killed legitimate deep reviews and restarted them from scratch on the next harness): **everyday 30 min, deep
+  60 min**, 60 min with no tier. Override in `tiers.json` with `"harness_timeout_seconds": {"everyday": 1800, "deep": 3600}`.
+  agy's own `--print-timeout` is set 30s under it. Fixes use the same value, with a minimum of 1500s. Classifier and
+  auth probes keep their own short timeouts. A timeout logs `! <harness> timed out after N min (hang guard); trying next`.
+- **Nothing has an overall time limit:** no tick deadline and no subprocess cap in the comment trigger.
+
 ## Cron logging
-Cron runs `cron-run.sh`, which logs to `logs/cron.log` (timestamped, with start/end banners) only when a run had action — exit≠0, reviews written, or a `!`/warning line; idle scans write nothing.
+Cron runs `cron-run.sh`, which logs to `logs/cron.log` (timestamped, with start/end banners naming the slot) only when a run had action — exit≠0, reviews written, or a `!`/warning line; idle scans write nothing. Appends take `logs/cron.log.lock`, so blocks from two slots never interleave.
 `prune-logs.sh` runs daily at 4:30am: drops cron.log lines older than 7 days (test-refactor.log: 35 days), trims `reviews.jsonl` lines older than 90 days (the file itself is never deleted), and deletes other log files 7+ days old. Preview with `DRY=1 ./prune-logs.sh`.
 Pre-timestamp history is in `logs/cron.log.pre-timestamps` (auto-deleted after 7 days).
 

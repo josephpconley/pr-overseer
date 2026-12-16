@@ -3,6 +3,11 @@
   "enabled": true,
   "default_tier": "deep",
   "dependabot_tier": "everyday",
+  "harness_timeout_seconds": {
+    "_notes": "Hard timeout per harness call, a hang guard rather than a budget (a timeout throws the work away and fails over to the next harness). Defaults: everyday 1800, deep 3600; fixes use max(1500, this).",
+    "everyday": 1800,
+    "deep": 3600
+  },
   "classifier": {
     "enabled": true,
     "harness": "antigravity",
