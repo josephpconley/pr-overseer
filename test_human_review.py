@@ -642,5 +642,196 @@ class WithheldNonOwnReview(unittest.TestCase):
         self.assertIn("review withheld for human review", out.getvalue())
 
 
+class PerRepoHumanReviewOff(unittest.TestCase):
+    """2026-12-21: per-repo repos.json "human_review": false disables the human-review gate for that repo only."""
+    RISKY = [(".github/workflows/ci.yml", 5, 0)]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        t = Path(self.tmp.name)
+        self.hp = t / "h.json"
+        self.hp.write_text(json.dumps({"default_cooldown_minutes": 15, "harnesses": [
+            {"id": "muse", "bin": "muse", "cooldown_until": None}]}))
+        for name, val in (("FALLBACK_REVIEWS", t / "reviews"), ("load_tiers", lambda *a, **k: CFG)):
+            p = mock.patch.object(rv, name, val); p.start(); self.addCleanup(p.stop)
+        self.addCleanup(rv.human_review_configure, [])
+        rv.human_review_configure([])
+        self.own_pr = {"number": 7, "title": "T", "url": "u", "headRefName": "b", "isDraft": False,
+                       "author": {"login": "me"}}
+        self.other_pr = {"number": 18, "title": "Workflow change", "url": "https://github.com/o/r/pull/18",
+                         "headRefName": "feat/wf", "isDraft": False, "author": {"login": "alice"}}
+
+    def off(self, repo="o/r"):
+        rv.human_review_configure([{"repo": repo, "human_review": False}])
+
+    def info(self, repo=None):
+        i = {"cfg": CFG, "tier": "deep", "reason": "wf", "source": "rules", "meta": meta(self.RISKY)}
+        if repo:
+            i["repo"] = repo
+        return i
+
+    def test_helper(self):
+        self.assertTrue(rv.repo_human_review_enabled({}))
+        self.assertTrue(rv.repo_human_review_enabled({"human_review": True}))
+        self.assertTrue(rv.repo_human_review_enabled(None))
+        self.assertFalse(rv.repo_human_review_enabled({"human_review": False}))
+        rv.human_review_configure([{"repo": "Ushahidi/dv-monolith", "human_review": False},
+                                   {"repo": "o/r"}, {"repo": "x/y", "human_review": True}])
+        self.assertFalse(rv.repo_human_review_on("ushahidi/dv-monolith"))
+        self.assertTrue(rv.repo_human_review_on("o/r"))
+        self.assertTrue(rv.repo_human_review_on("x/y"))
+        self.assertTrue(rv.repo_human_review_on("unknown/repo"))
+
+    def test_reason_and_soft_default_vs_off(self):
+        self.assertIsNotNone(rv.human_review_reason(self.info("o/r"), "", self.own_pr))
+        self.assertIsNotNone(rv.soft_approval_reason("APPROVE", self.info("o/r"), "", self.own_pr))
+        self.assertIsNotNone(rv.human_review_reason(self.info(), "", self.own_pr))  # no repo key: unchanged
+        self.off()
+        self.assertIsNone(rv.human_review_reason(self.info("o/r"), "", self.own_pr))
+        self.assertIsNone(rv.soft_approval_reason("APPROVE", self.info("o/r"), "", self.own_pr))
+        # other repos unaffected
+        self.assertIsNotNone(rv.human_review_reason(self.info("a/b"), "", self.own_pr))
+
+    def test_flag_skipped_when_off(self):
+        self.off()
+        emails = []
+        with mock.patch.object(rv, "send_human_review_email",
+                               lambda *a, **k: (emails.append(a), "sent")[1]), \
+                mock.patch.object(rv, "run", return_value=cp(0, '{"labels":[],"comments":[]}')) as run_, \
+                mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            rec = rv.flag_for_human_review("o/r", 7, self.own_pr, "me", tier_info=self.info("o/r"), diff="",
+                                           verdict="APPROVE")
+        self.assertIsNone(rec)
+        self.assertEqual(emails, [])
+        run_.assert_not_called()
+        self.assertFalse(rv.human_marker_path("o/r", 7).exists())
+        self.assertIn("human_review false for this repo", out.getvalue())
+
+    def test_flag_default_still_flags(self):
+        emails = []
+        with mock.patch.object(rv, "send_human_review_email",
+                               lambda *a, **k: (emails.append(a), "sent")[1]), \
+                mock.patch.object(rv, "run", return_value=cp(0, '{"labels":[],"comments":[]}')), \
+                mock.patch("sys.stdout", new_callable=__import__("io").StringIO):
+            rv.flag_for_human_review("o/r", 7, self.own_pr, "me", tier_info=self.info("o/r"), diff="",
+                                     verdict="APPROVE")
+        self.assertEqual(len(emails), 1)
+        self.assertTrue(rv.human_marker_path("o/r", 7).exists())
+
+    def test_merge_hold_off(self):
+        mp = rv.human_marker_path("o/r", 7); mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(json.dumps({"label": "added"}))
+        with mock.patch.object(rv, "run", return_value=cp(0, '{"labels":[{"name":"needs-human-review"}]}')):
+            self.assertTrue(rv.human_review_merge_hold("o/r", 7, CFG, None, write=False)[0])
+            self.off()
+            held, why = rv.human_review_merge_hold("o/r", 7, CFG, {"reasons": ["x"]}, write=False)
+        self.assertFalse(held); self.assertIn("human_review false", why)
+
+    def test_withheld_marker_ignored_when_off(self):
+        mp = rv.human_marker_path("o/r", 18); mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(json.dumps({"review_withheld": True, "verdict": "APPROVE", "at": "2026-12-20T10:00:00Z"}))
+        self.assertIsNotNone(rv.withheld_human_review_by("o/r", 18))
+        self.off()
+        self.assertIsNone(rv.withheld_human_review_by("o/r", 18))
+        self.assertIsNone(rv.withheld_human_review_by("a/b", 18))
+
+    def _run_review_one(self, pr, mode, merge_on_approve=True):
+        m = meta(self.RISKY)
+        emails = []
+        stubs = {
+            "fetch_ci_status": lambda *a: {"statusCheckRollup": []},
+            "summarize_ci": lambda *a: {"state": "green"},
+            "ci_label": lambda *a: "green",
+            "create_pr_worktree": lambda *a: Path(self.tmp.name),
+            "remove_worktree": lambda *a: None, "ensure_stubs": lambda *a: [],
+            "fetch_pr_diff": lambda *a: "", "read_context": lambda *a: "",
+            "fetch_classify_meta": lambda *a: m,
+            "write_review": lambda *a: Path(self.tmp.name) / f"PR-{pr['number']}.md",
+            "_ensure_label": lambda *a: None,
+            "send_human_review_email": lambda hr, subj, body: (emails.append((subj, body)), "sent (test)")[1],
+            "maybe_request_codeowner_review": lambda *a, **k: None,
+        }
+        def fake_run(cmd, **kw):
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return cp(0, '{"labels":[],"comments":[]}')
+            if cmd[:2] == ["git", "rev-parse"]:
+                return cp(0, "abc\n")
+            return cp(0, "ok")
+        runner = mock.Mock(return_value=cp(0, "fine\n\nVERDICT: APPROVE\n", ""))
+        with mock.patch.multiple(rv, **stubs), mock.patch.object(rv, "run", side_effect=fake_run), \
+                mock.patch.object(rv, "submit_github_review", return_value=(True, "APPROVE")) as submit, \
+                mock.patch.object(rv, "post_review_comment", return_value=(True, "COMMENT")) as comment, \
+                mock.patch.object(rv, "admin_merge", return_value=(True, "MERGED")) as merge, \
+                mock.patch.object(rv, "set_pr_state", return_value=[]) as set_state, \
+                mock.patch.dict(rv.RUNNERS, {"muse": runner}), \
+                mock.patch.object(rv.shutil, "which", return_value="/x"), \
+                mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            rv.review_one("o/r", Path(self.tmp.name), pr, {}, self.hp, mode=mode, login="me", pre=(None, {}, {}),
+                          merge_on_approve=merge_on_approve)
+        return submit, comment, merge, set_state, emails, out.getvalue()
+
+    def test_review_one_other_author_posts_review_when_off(self):
+        submit, comment, merge, set_state, emails, out = self._run_review_one(self.other_pr, "review")
+        submit.assert_not_called()   # default: withheld
+        self.assertEqual(len(emails), 1)
+        mp = rv.human_marker_path("o/r", 18)
+        if mp.exists():
+            mp.unlink()
+        self.off()
+        submit, comment, merge, set_state, emails, out = self._run_review_one(self.other_pr, "review")
+        self.assertTrue(submit.called or comment.called)
+        self.assertEqual(emails, [])
+        self.assertFalse(mp.exists())
+        self.assertNotIn("needs_human", [c.args[2] for c in set_state.call_args_list])
+        self.assertNotIn("not posting", out)
+
+    def test_review_one_own_approve_not_soft_and_not_held_when_off(self):
+        submit, comment, merge, set_state, emails, out = self._run_review_one(self.own_pr, "self_review")
+        merge.assert_not_called()   # default: soft approval + held
+        mp = rv.human_marker_path("o/r", 7)
+        if mp.exists():
+            mp.unlink()
+        self.off()
+        submit, comment, merge, set_state, emails, out = self._run_review_one(self.own_pr, "self_review")
+        comment.assert_called_once()
+        self.assertIsNone(comment.call_args.kwargs.get("soft_why"))
+        merge.assert_called_once()
+        self.assertEqual(emails, [])
+        self.assertFalse(mp.exists())
+        self.assertNotIn("merge held", out)
+        self.assertNotIn("hold released", out)
+        self.assertNotIn("needs_human", [c.args[2] for c in set_state.call_args_list])
+
+    def test_main_configures_from_repos_json(self):
+        import io, sys
+        t = Path(self.tmp.name)
+        clone = t / "clone"; clone.mkdir()
+        repos = t / "repos.json"
+        repos.write_text(json.dumps({"github_login": "me", "repos": [
+            {"repo": "o/r", "path": str(clone), "review_mode": "review", "human_review": False}]}))
+        mp = rv.human_marker_path("o/r", 18); mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(json.dumps({"repo": "o/r", "number": 18, "review_withheld": True,
+                                  "verdict": "APPROVE", "at": "2026-12-20T10:00:00Z"}))
+        def fake_run(cmd, **kw):
+            if cmd[:3] == ["gh", "api", "user"]:
+                return cp(0, "me\n")
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return cp(0, '{"reviews":[],"comments":[]}')
+            return cp(0, "")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["review.py", "--repos-config", str(repos), "--harnesses-config",
+                                             str(self.hp), "--dry-run"]), \
+                mock.patch("fcntl.flock"), \
+                mock.patch.object(rv, "run", side_effect=fake_run), \
+                mock.patch.object(rv, "list_review_requested_prs", return_value=[self.other_pr]), \
+                mock.patch.object(rv, "existing_review_by", return_value=None), \
+                mock.patch("sys.stdout", out):
+            rc = rv.main()
+        self.assertEqual(rc, 0)
+        self.assertFalse(rv.repo_human_review_on("o/r"))
+        self.assertNotIn("review withheld for human review", out.getvalue())
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -248,6 +248,8 @@ Note (comment channel only): the comment is posted with the overseer's gh login.
 doesn't notify you of your own @mention. The label and email are the real pings in that case.
 
 Turn off: `"human_review": {"enabled": false}`. Missing block → the code defaults above (enabled, no email).
+
+**Per-repo opt-out (added 2026-12-21):** set `"human_review": false` on a repo entry in `repos.json` to turn the needs-human-review gate off for that repo only. The repo is still reviewed normally (and Dependabot triage is unaffected): reviews of other people's PRs are posted to GitHub instead of withheld, own-PR APPROVEs are normal (not soft) and not held for human review, no ping/email or `HUMAN-PR-<N>.json` record is written, and an older withheld marker no longer blocks the PR. Omitted or `true` keeps the behavior above. Set on the four `ushahidi/*` repos on 2026-12-21.
 Tests: `python3 test_human_review.py`.
 
 ### Withheld reviews & soft approval for flagged PRs (updated 2026-11-25)

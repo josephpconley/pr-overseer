@@ -3082,6 +3082,8 @@ def human_review_merge_hold(repo: str, number: int, tiers_cfg: dict[str, Any] | 
       otherwise → hold until released.
     No record: a needs-human-review label already on the PR (legacy / manual) → hold; GitHub unreadable
     → hold (fail closed); else not flagged."""
+    if not repo_human_review_on(repo):
+        return False, "human_review false for this repo"
     hr = human_review_config(tiers_cfg)
     if not hr.get("hold_merge", True):
         return False, "hold_merge off"
@@ -3200,6 +3202,9 @@ def flag_for_human_review(repo: str, number: int, pr: dict[str, Any], login: str
     even if a prior HUMAN-PR-N.json / GitHub marker exists (cron already skips withheld PRs via
     withheld_human_review_by, so re-entry only happens on explicit --force / URL runs)."""
     try:
+        if not repo_human_review_on(repo):
+            print("    human-review: no (human_review false for this repo in repos.json)")
+            return None
         cfg = tier_info.get("cfg")
         meta = tier_info.get("meta")
         flag, reasons, why_not = human_review_decision(tier_info.get("tier"), meta, diff, cfg, pr)
@@ -3781,6 +3786,8 @@ def submit_github_review(repo: str, number: int, verdict: str, body: str, *,
 
 def withheld_human_review_by(repo: str, number: int) -> str | None:
     """Return a reason if a review for this PR was already withheld for human review (emailed, not posted)."""
+    if not repo_human_review_on(repo):
+        return None   # per-repo "human_review": false → an old withheld marker no longer blocks
     mpath = human_marker_path(repo, number)
     if not mpath.is_file():
         return None
@@ -3834,6 +3841,8 @@ def human_review_reason(tier_info: dict[str, Any], diff: str, pr: dict[str, Any]
     an unexpected error returns a reason string."""
     if not tier_info:
         return None
+    if tier_info.get("repo") and not repo_human_review_on(str(tier_info["repo"])):
+        return None   # per-repo "human_review": false → never withheld / soft
     try:
         flag, reasons, _why = human_review_decision(tier_info.get("tier"), tier_info.get("meta"), diff,
                                                     tier_info.get("cfg"), pr)
@@ -3906,6 +3915,30 @@ def canonical_state_label(name: str) -> str:
     return STATE_LABELS[key][0] if key else name
 _LABELS_ON: set[str] = set()                 # repos (lowercase) with labels enabled this run
 _LABELS_ENSURED: set[tuple[str, str]] = set()   # (repo, state) labels already created this run
+
+
+# Per-repo needs-human-review opt-out (added 2026-12-21, Joe: pause Ushahidi pings).
+# repos.json per-repo "human_review": false → that repo is still reviewed (and Dependabot triage still runs),
+# but nothing is withheld, no soft approval, no ping/email, no HUMAN-PR-N.json record, no merge hold, and an
+# old withheld marker no longer blocks the PR. Omitted or true → unchanged behavior.
+_REPO_HUMAN_REVIEW_OFF: set[str] = set()
+
+
+def repo_human_review_enabled(entry: dict[str, Any] | None) -> bool:
+    """False only when the repos.json entry has "human_review": false."""
+    if not isinstance(entry, dict):
+        return True
+    return entry.get("human_review", True) is not False
+
+
+def human_review_configure(entries: list[dict[str, Any]]) -> None:
+    _REPO_HUMAN_REVIEW_OFF.clear()
+    _REPO_HUMAN_REVIEW_OFF.update(str(e.get("repo", "")).lower() for e in entries or []
+                                  if isinstance(e, dict) and not repo_human_review_enabled(e))
+
+
+def repo_human_review_on(repo: str) -> bool:
+    return (repo or "").lower() not in _REPO_HUMAN_REVIEW_OFF
 
 
 def labels_enabled(entry: dict[str, Any], cfg: dict[str, Any]) -> bool:
@@ -4101,7 +4134,7 @@ def run_sync_labels(args: argparse.Namespace, entries: list[dict[str, Any]], rep
                 continue
             hold = False
             mp = human_marker_path(repo, num)
-            if mp.is_file():
+            if mp.is_file() and repo_human_review_on(repo):
                 try:
                     hold = not load_json(mp).get("cleared_at")
                 except (OSError, json.JSONDecodeError):
@@ -4198,6 +4231,8 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
         tier_info: dict[str, Any] = {}
         tier_label = apply_tier_for_pr(repo, number, harnesses_path, diff=diff, override=tier_override,
                                        info=tier_info, use_cache=not URL_RUN)
+        if tier_info:
+            tier_info["repo"] = repo
 
         default_cd = int(harness_data.get("default_cooldown_minutes") or 15)
         if pre is not None:
@@ -4369,7 +4404,7 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                     outcome.append("merge held (needs-human-review)")
                     set_pr_state(repo, number, "needs_human")
                 else:
-                    if held_why and held_why not in ("not flagged", "hold_merge off"):
+                    if held_why and held_why not in ("not flagged", "hold_merge off", "human_review false for this repo"):
                         print(f"    human-review hold released: {held_why}")
                     mok, mdetail = admin_merge(repo, number, merge_method, expected_head=reviewed_sha)
                     if mok:
@@ -5813,6 +5848,7 @@ def main() -> int:
             args.repo = entries[0]["repo"]
 
     labels_configure(repos_cfg.get("repos") or [], repos_cfg)
+    human_review_configure(repos_cfg.get("repos") or [])
     if args.sync_labels:
         return run_sync_labels(args, entries, repos_cfg, login)
     if args.dependabot and args.address_feedback:
@@ -6060,6 +6096,8 @@ def main() -> int:
                         set_active_tier(None, None)
                         # Dry run: report only — never labels, comments or emails.
                         f_, rs_, wn_ = human_review_decision(t_, m_, d_, tcfg, pr)
+                        if not repo_human_review_on(repo):
+                            f_, wn_ = False, "human_review false for this repo in repos.json"
                         own_ = bool(login) and pr_author(pr).lower() == login.lower()
                         if f_ and not own_:
                             print(f"    human-review (dry-run): WOULD FLAG → NO review posted to GitHub "
