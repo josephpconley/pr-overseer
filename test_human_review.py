@@ -427,6 +427,14 @@ class EmailOnly(unittest.TestCase):
         out, calls = self.go(merge_candidate=False)
         mail = next(c.kwargs["input_text"] for c in calls if c.args[0][0] == "/usr/sbin/sendmail")
         self.assertNotIn("HELD", mail); self.assertFalse(out["merge_held"])
+        # own PR, no auto-merge: the next step is on GitHub, not a release command
+        self.assertIn("request a reviewer or merge it on GitHub", mail); self.assertNotIn("--release-human-review", mail)
+
+    def test_other_author_email_has_no_next_step_note(self):
+        with mock.patch.dict(PR, author={"login": "bob"}):
+            out, calls = self.go(merge_candidate=False)
+        mail = next(c.kwargs["input_text"] for c in calls if c.args[0][0] == "/usr/sbin/sendmail")
+        self.assertNotIn("request a reviewer", mail)
 
     def test_existing_label_or_marker_counts_as_flagged(self):
         out, calls = self.go(view='{"labels":[{"name":"needs-human-review"}],"comments":[]}')

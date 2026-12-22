@@ -214,12 +214,14 @@ class ReviewOneCodeownerIntegration(base.Base):
         self.assertEqual(len(self.merges()), 1, log)
         self.assertEqual(api_calls, [], log)
 
-    def test_held_merge_requests_codeowner(self):
-        res, log, api_calls = self._run(merge_on_approve=True, hold=(True, "flagged"))
-        self.assertIsNotNone(res, log)
-        self.assertEqual(self.merges(), [], log)
-        self.assertEqual(len(api_calls), 1, log)
-        self.assertIn("reviewers[]=alice", api_calls[0])
+    def test_held_pr_does_not_request_codeowner(self):
+        for moa in (True, False):
+            with self.subTest(merge_on_approve=moa):
+                res, log, api_calls = self._run(merge_on_approve=moa, hold=(True, "flagged"))
+                self.assertIsNotNone(res, log)
+                self.assertEqual(self.merges(), [], log)
+                self.assertEqual(api_calls, [], log)
+                self.assertNotIn("requested review from", log)
 
     def test_ci_blocked_merge_does_not_request_codeowner(self):
         res, log, api_calls = self._run(merge_on_approve=True, rollup=base.RED)
@@ -251,6 +253,14 @@ class ReviewOneCodeownerIntegration(base.Base):
         self.assertEqual(len(api_calls), 1, log)
 
     def test_dry_run_reports_codeowner_request(self):
+        self.assertIn("codeowners (dry-run): would request review from @alice", self._dry_run((False, "")))
+
+    def test_dry_run_reports_held_codeowner_request(self):
+        log = self._dry_run((True, "flagged"))
+        self.assertIn("codeowners (dry-run): not requested, PR is held for you (flagged)", log)
+        self.assertNotIn("would request review", log)
+
+    def _dry_run(self, hold):
         repos = self.tmp / "repos.json"
         repos.write_text(json.dumps({
             "github_login": base.LOGIN,
@@ -272,11 +282,12 @@ class ReviewOneCodeownerIntegration(base.Base):
              mock.patch.object(rv, "load_fix_state", return_value={"attempts": []}), \
              mock.patch.object(rv, "fetch_pr_authoring", return_value=base.CLAUDE_META), \
              mock.patch.object(rv, "load_tiers", return_value=None), \
+             mock.patch.object(rv, "human_review_merge_hold", return_value=hold), \
              redirect_stdout(out), redirect_stderr(err):
             rc = rv.main()
         log = out.getvalue() + err.getvalue()
         self.assertEqual(rc, 0, log)
-        self.assertIn("codeowners (dry-run): would request review from @alice", log)
+        return log
 
 
 if __name__ == "__main__":

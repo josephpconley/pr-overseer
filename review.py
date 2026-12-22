@@ -3151,6 +3151,19 @@ def test_refactor_merge_hold(repo: str, number: int, pr: dict[str, Any] | None =
     return False, "not a test-refactor PR"
 
 
+def pr_hold(repo: str, number: int, pr: dict[str, Any], tiers_cfg: dict[str, Any] | None,
+            flag_rec: dict[str, Any] | None = None, *, write: bool = True) -> tuple[bool, str]:
+    """(held?, why): is this own PR waiting for its author? A held PR is neither merged nor sent
+    to CODEOWNERS. A test-refactor hold's why starts with "test-refactor:". Errors hold (fail closed)."""
+    try:
+        held, why = test_refactor_merge_hold(repo, number, pr)
+        if held:
+            return True, f"test-refactor: {why}"
+        return human_review_merge_hold(repo, number, tiers_cfg, flag_rec, write=write)
+    except Exception as e:  # noqa: BLE001
+        return True, f"hold check error {e!r}; fail closed"
+
+
 def release_human_review(repo: str, number: int) -> int:
     """CLI: stamp cleared_at in HUMAN-PR-N.json (creating a record if needed). Local only — never
     touches GitHub (labels/comments stay as they are)."""
@@ -3228,6 +3241,11 @@ def flag_for_human_review(repo: str, number: int, pr: dict[str, Any], login: str
                          f"Or merge it yourself on GitHub.")
             comment_note = (f"Auto-merge is held until {mention} releases it "
                             f"(`{release_command(repo, number)}`, then a `--force` re-review).")
+        elif (not review_withheld and not pr.get("isDraft") and hr.get("hold_merge", True)
+              and pr_author(pr).lower() == login.lower()):
+            comment_note = None
+            hold_note = ("CODEOWNERS were not asked to review. When you're happy with it, request a reviewer "
+                         "or merge it on GitHub.")
         else:
             hold_note = comment_note = None
         rec: dict[str, Any] = {"repo": repo, "number": number, "url": url, "head": head, "reasons": reasons,
@@ -4380,18 +4398,11 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                                                  review_path=path)
             merged = False
             ci_blocked = False
+            held, held_why = False, ""
+            own_approved = ok and own and not pr.get("isDraft") and verdict == "APPROVE"
+            if own_approved:
+                held, held_why = pr_hold(repo, number, pr, tier_info.get("cfg") or load_tiers(), flag_rec)
             if action == "merge":
-                held, held_why = (False, "")
-                if ok:
-                    try:
-                        held, held_why = test_refactor_merge_hold(repo, number, pr)
-                        if held:
-                            held_why = f"test-refactor: {held_why}"
-                        else:
-                            held, held_why = human_review_merge_hold(repo, number,
-                                                                     tier_info.get("cfg") or load_tiers(), flag_rec)
-                    except Exception as e:  # noqa: BLE001 — unknown → hold (fail closed)
-                        held, held_why = True, f"hold check error {e!r}; fail closed"
                 if not ok:
                     print("    ! skipping merge because posting the review failed", file=sys.stderr)
                 elif held and held_why.startswith("test-refactor:"):
@@ -4422,7 +4433,12 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                     why = "draft" if pr.get("isDraft") else ("not authored by " + login if not own else "n/a")
                 print(f"    self_review: not merging ({why})")
                 outcome.append(f"not merged ({why})")
-            if ok and own and not pr.get("isDraft") and verdict == "APPROVE" and not merged and not ci_blocked:
+            if own_approved and held:
+                if action != "merge":   # the merge branch already logged and labeled its hold
+                    print(f"    codeowners: not requested, PR is held for you ({held_why}); request a reviewer or merge on GitHub")
+                    outcome.append("codeowners not requested (needs human review)")
+                    set_pr_state(repo, number, "needs_human")
+            elif own_approved and not merged and not ci_blocked:
                 meta_files = [f.get("path") for f in ((tier_info.get("meta") or {}).get("files") or []) if f.get("path")]
                 review_files = meta_files or changed_paths_from_diff(diff)
                 req_detail = maybe_request_codeowner_review(repo, repo_path, pr, login, review_files)
@@ -6040,7 +6056,6 @@ def main() -> int:
                 continue
             if args.dry_run:
                 approve_plan = plan_action(mode, "APPROVE", pr, login, merge_on_approve=merge_on_approve)
-                th_, h_ = False, False
                 if approve_plan == "merge":
                     g_ok, g_reason, _h, g_ci = ci_merge_gate(repo, int(pr["number"]))
                     if g_ci and g_ci["state"] == "pending" and URL_RUN:
@@ -6053,13 +6068,9 @@ def main() -> int:
                         gate_txt = f"CI gate BLOCK → comment only, no merge ({g_reason})"
                     plan = (f"on APPROVE: comment + admin {merge_method}-merge only if CI gate passes "
                             f"[{gate_txt}]; on REQUEST_CHANGES: comment only")
-                    th_, thw_ = test_refactor_merge_hold(repo, num, pr)
-                    try:
-                        h_, hw_ = human_review_merge_hold(repo, num, load_tiers(), None, write=False)
-                    except Exception as e:  # noqa: BLE001
-                        h_, hw_ = True, f"hold check error {e!r}"
-                    if th_:
-                        plan += f" [merge held: {thw_}]"
+                    h_, hw_ = pr_hold(repo, num, pr, load_tiers(), write=False)
+                    if h_ and hw_.startswith("test-refactor:"):
+                        plan += f" [merge held: {hw_}]"
                     elif h_:
                         plan += f" [merge held: needs-human-review ({hw_})]"
                 elif mode == "self_review" and pr_author(pr).lower() == login.lower():
@@ -6117,17 +6128,20 @@ def main() -> int:
                         else:
                             print(f"    human-review (dry-run): no ({wn_})")
                     own_ = bool(login) and pr_author(pr).lower() == login.lower()
-                    if own_ and not pr.get("isDraft") and (
-                        approve_plan != "merge" or th_ or h_
-                        or (tcfg and f_ and human_review_config(tcfg).get("hold_merge", True))
-                    ):
-                        dry_files = (
-                            [f.get("path") for f in ((m_ or {}).get("files") or []) if f.get("path")]
-                            or changed_paths_from_diff(d_ or "")
-                        )
-                        if not dry_files and load_codeowners(path, pr.get("baseRefName"))[0]:
-                            dry_files = changed_paths_from_diff(fetch_pr_diff(repo, num))
-                        maybe_request_codeowner_review(repo, path, pr, login, dry_files, dry_run=True)
+                    if own_ and not pr.get("isDraft") and approve_plan != "merge":
+                        # A first flag this run would hold too; once a marker exists, pr_hold decides.
+                        new_flag = {"reasons": rs_} if f_ and not human_marker_path(repo, num).is_file() else None
+                        co_held, co_why = pr_hold(repo, num, pr, tcfg, new_flag, write=False)
+                        if co_held:
+                            print(f"    codeowners (dry-run): not requested, PR is held for you ({co_why})")
+                        else:
+                            dry_files = (
+                                [f.get("path") for f in ((m_ or {}).get("files") or []) if f.get("path")]
+                                or changed_paths_from_diff(d_ or "")
+                            )
+                            if not dry_files and load_codeowners(path, pr.get("baseRefName"))[0]:
+                                dry_files = changed_paths_from_diff(fetch_pr_diff(repo, num))
+                            maybe_request_codeowner_review(repo, path, pr, login, dry_files, dry_run=True)
                 else:
                     print("    harness pick (dry-run): none now (all non-excluded harnesses cooling down) → would defer")
                 continue

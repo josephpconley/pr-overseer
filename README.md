@@ -237,6 +237,10 @@ python3 review.py --repo <owner/repo> --pr <N> --force                  # re-rev
 
 Or merge it yourself on GitHub. `--release-human-review` creates a record if none exists (e.g. a PR labeled by
 hand). Once released, a label still on the PR no longer holds the merge.
+
+In repos that don't auto-merge (`merge_on_approve: false`), the same hold means CODEOWNERS are not asked to review.
+Nothing needs releasing there: look at the PR, then request a reviewer (or merge) on GitHub.
+
 **Legacy path:** for a PR whose record says the label was `added`/`present`, removing the label on GitHub
 also releases it (the next `--force` re-review stamps `cleared_at` and merges).
 A held PR is not retried by cron: it already has its self-review comment, so it waits for you.
@@ -512,7 +516,7 @@ Unknown/human latest commit → nobody excluded. Every review logs `latest commi
 
 Optional `merge_method`: `squash` (default), `merge`, or `rebase` — use whatever the repo requires (some orgs only allow squash).
 
-Optional `merge_on_approve` (self_review only, default `true`): set `false` to still self-review your own PRs (comment only) and still review PRs that request your review, but **never auto-merge**. Use this in shared orgs where someone else merges. `merge_method` of `none` / `off` / `false` / `no` is the same switch; Dependabot triage still uses `squash` (or an explicit squash/merge/rebase method) in that case. Per-repo `address_feedback: false` turns off auto-push fixes on those repos. On any published (non-draft) own PR that gets `APPROVE` and is not auto-merged (e.g. `merge_on_approve: false`, `review` mode, or a held merge), the overseer checks `CODEOWNERS` (`.github/CODEOWNERS`, `CODEOWNERS`, `docs/CODEOWNERS` on `origin/<base>` or the local clone) for non-author owners/teams and requests their review via GitHub's `requested_reviewers` REST API (skipping if any human/team review is already requested).
+Optional `merge_on_approve` (self_review only, default `true`): set `false` to still self-review your own PRs (comment only) and still review PRs that request your review, but **never auto-merge**. Use this in shared orgs where someone else merges. `merge_method` of `none` / `off` / `false` / `no` is the same switch; Dependabot triage still uses `squash` (or an explicit squash/merge/rebase method) in that case. Per-repo `address_feedback: false` turns off auto-push fixes on those repos. On any published (non-draft) own PR that gets `APPROVE` and is not auto-merged (e.g. `merge_on_approve: false` or `review` mode) and is not held for human review (see "Merge hold"), the overseer checks `CODEOWNERS` (`.github/CODEOWNERS`, `CODEOWNERS`, `docs/CODEOWNERS` on `origin/<base>` or the local clone) for non-author owners/teams and requests their review via GitHub's `requested_reviewers` REST API (skipping if any human/team review is already requested).
 
 ### CI gate — no merge without ALL checks green (fail closed)
 Every merge (self_review APPROVE and Dependabot SAFE_MERGE) goes through `admin_merge()`, which first runs `ci_merge_gate()`: it re-reads the PR from GitHub right before merging and only merges when the PR is open, non-draft, not conflicting, its head SHA equals the SHA that was reviewed, and **every** reported check in `statusCheckRollup` passed (SUCCESS / NEUTRAL / SKIPPED) — or the repo has no CI checks configured (empty `statusCheckRollup` list). Pending, failing, cancelled, unknown, missing `statusCheckRollup`, or a status-fetch error → no merge. The merge is pinned with `--match-head-commit <sha>`, so a push after the gate can't slip in. `dependabot_ignore_checks` does NOT apply to the merge gate.
