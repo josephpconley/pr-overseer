@@ -259,11 +259,13 @@ class HealthCliTest(unittest.TestCase):
 
 
 class CronRunHookTest(unittest.TestCase):
-    """cron-run.sh must call health.py after a completed tick, and not after flock skip."""
+    """cron-run.sh must call health.py after a completed tick, and not when every slot is busy."""
 
     def test_cron_run_invokes_health_py(self):
-        src = Path("/home/jconley/workspace/ai/pr-overseer/cron-run.sh").read_text(encoding="utf-8")
-        self.assertIn("flock -n 9 || exit 0", src)
+        src = (Path(__file__).resolve().parent / "cron-run.sh").read_text(encoding="utf-8")
+        slots_busy = '[ -n "$got" ] || exit 0'
+        self.assertIn("flock -n 9", src)
+        self.assertIn(slots_busy, src)
         self.assertIn('health.py" --record --exit-code "$rc" --log-file "$TMP"', src)
         # hook is after rc=$? and must not abort the tick
         self.assertIn('python3 "$ROOT/health.py"', src)
@@ -271,8 +273,8 @@ class CronRunHookTest(unittest.TestCase):
         # hook comes after the review command and rc capture, before or beside logging
         rec_at = src.find("health.py")
         rc_at = src.find("rc=$?")
-        flock_at = src.find("flock -n 9 || exit 0")
-        self.assertGreater(rc_at, flock_at)
+        skip_at = src.find(slots_busy)
+        self.assertGreater(rc_at, skip_at)
         self.assertGreater(rec_at, rc_at)
 
 

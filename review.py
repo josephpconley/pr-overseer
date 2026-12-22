@@ -146,6 +146,11 @@ def load_json(path: Path) -> dict[str, Any]:
         return json.load(f)
 
 
+def _under_test() -> bool:
+    """True under pytest or `python3 test_X.py` (unittest is never imported by a real run)."""
+    return "unittest" in sys.modules or "PYTEST_CURRENT_TEST" in os.environ
+
+
 def save_json(path: Path, data: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     with tmp.open("w") as f:
@@ -174,7 +179,7 @@ def _locks_dir() -> Path:
     """LOCKS_DIR, except under a test runner (unpatched): a private temp dir, so tests never share or
     leave lock files with real runs (same idea as the USAGE_LOG test guard)."""
     global _TEST_LOCKS_DIR
-    if LOCKS_DIR == _DEFAULT_LOCKS_DIR and ("unittest" in sys.modules or "PYTEST_CURRENT_TEST" in os.environ):
+    if LOCKS_DIR == _DEFAULT_LOCKS_DIR and _under_test():
         if _TEST_LOCKS_DIR is None:
             _TEST_LOCKS_DIR = Path(tempfile.mkdtemp(prefix="overseer-test-locks-"))
             import atexit
@@ -372,7 +377,7 @@ def usage_context(repo: str | None, pr: int | None, mode: str | None):
 
 def _usage_append(rec: dict[str, Any]) -> None:
     global _USAGE_WARNED
-    if "PYTEST_CURRENT_TEST" in os.environ and USAGE_LOG == _DEFAULT_USAGE_LOG:
+    if _under_test() and USAGE_LOG == _DEFAULT_USAGE_LOG:
         return   # tests must not write the real log (they patch USAGE_LOG to a temp file)
     try:
         USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
@@ -1435,7 +1440,7 @@ def scan_harnesses_auth(harnesses_path: Path, *, output_path: Path | str | None 
     }
 
     skip_default_test_write = (
-        "PYTEST_CURRENT_TEST" in os.environ
+        _under_test()
         and output_path is None
         and not os.environ.get("OVERSEER_HARNESS_AUTH_PATH", "").strip()
     )
