@@ -2841,6 +2841,11 @@ HUMAN_REVIEW_DEFAULTS: dict[str, Any] = {
     "globs": None,            # None → rules.deep_globs
     "hold_merge": True,       # self_review: flagged PRs are never auto-merged until released
     "channels": ["email"],    # any of "email", "label", "comment" (label/comment off since 2026-11-13)
+    "action_base_url": None,  # e.g. "https://my-host.ts.net" → one-click email action buttons
+    "action_listen_host": "127.0.0.1",
+    "action_listen_port": 8787,
+    "action_secret_file": "~/.config/pr-overseer/action-secret",
+    "action_token_ttl_hours": 168,
 }
 
 
@@ -2990,7 +2995,8 @@ def read_smtp_password(path_s: str) -> str:
 
 
 def send_smtp_email(hr: dict[str, Any], to: str, subject: str, body: str,
-                    *, header_kind: str = "needs-human-review") -> str:
+                    *, header_kind: str = "needs-human-review",
+                    html_body: str | None = None) -> str:
     """Built-in SMTP sender (smtplib, STARTTLS). Never logs or returns the password."""
     import smtplib
     import ssl
@@ -3008,6 +3014,8 @@ def send_smtp_email(hr: dict[str, Any], to: str, subject: str, body: str,
     msg["From"], msg["To"], msg["Subject"] = user, to, subject
     msg["X-Overseer"] = header_kind
     msg.set_content(body)
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
     try:
         with smtplib.SMTP(host, port, timeout=60) as srv:
             srv.ehlo()
@@ -3025,7 +3033,8 @@ def send_smtp_email(hr: dict[str, Any], to: str, subject: str, body: str,
 
 
 def send_overseer_email(hr: dict[str, Any], subject: str, body: str,
-                        *, header_kind: str = "needs-human-review") -> str:
+                        *, header_kind: str = "needs-human-review",
+                        html_body: str | None = None) -> str:
     """Pluggable email step: email_transport "smtp" → built-in smtplib sender; otherwise pipe an
     RFC 822 message to email_command (default sendmail -t).
     No recipient / missing binary / non-zero exit → returns a status string, never raises."""
@@ -3034,7 +3043,7 @@ def send_overseer_email(hr: dict[str, Any], subject: str, body: str,
         return "skipped (human_review.email_to not set)"
     if str(hr.get("email_transport") or "sendmail").lower() == "smtp":
         try:
-            return send_smtp_email(hr, to, subject, body, header_kind=header_kind)
+            return send_smtp_email(hr, to, subject, body, header_kind=header_kind, html_body=html_body)
         except Exception as e:  # noqa: BLE001 — never raise into the review
             return f"failed (smtp: {e.__class__.__name__})"
     cmd = hr.get("email_command") or HUMAN_REVIEW_DEFAULTS["email_command"]
@@ -3042,8 +3051,17 @@ def send_overseer_email(hr: dict[str, Any], subject: str, body: str,
         cmd = cmd.split()
     if not cmd or not (shutil.which(cmd[0]) or Path(cmd[0]).is_file()):
         return f"skipped ({cmd[0] if cmd else 'email_command'} not found)"
-    msg = (f"To: {to}\nSubject: {subject}\nContent-Type: text/plain; charset=utf-8\n"
-           f"X-Overseer: {header_kind}\n\n{body}")
+    if html_body:
+        from email.message import EmailMessage
+        em = EmailMessage()
+        em["To"], em["Subject"] = to, subject
+        em["X-Overseer"] = header_kind
+        em.set_content(body)
+        em.add_alternative(html_body, subtype="html")
+        msg = em.as_string()
+    else:
+        msg = (f"To: {to}\nSubject: {subject}\nContent-Type: text/plain; charset=utf-8\n"
+               f"X-Overseer: {header_kind}\n\n{body}")
     try:
         cp = run(list(cmd), input_text=msg, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -3053,8 +3071,9 @@ def send_overseer_email(hr: dict[str, Any], subject: str, body: str,
     return f"handed to {cmd[0]} for {to} (exit 0)"
 
 
-def send_human_review_email(hr: dict[str, Any], subject: str, body: str) -> str:
-    return send_overseer_email(hr, subject, body, header_kind="needs-human-review")
+def send_human_review_email(hr: dict[str, Any], subject: str, body: str,
+                            *, html_body: str | None = None) -> str:
+    return send_overseer_email(hr, subject, body, header_kind="needs-human-review", html_body=html_body)
 
 
 def human_review_channels(hr: dict[str, Any]) -> set[str]:
@@ -3258,6 +3277,8 @@ def flag_for_human_review(repo: str, number: int, pr: dict[str, Any], login: str
                                "merge_held": held, "review_withheld": review_withheld, "at": _now_z()}
         if review_path:
             rec["review_path"] = str(review_path)
+        if review_body and review_body.strip():
+            rec["review_body"] = review_body.strip()
         print(f"    human-review: FLAG ({', '.join(sorted(channels)) or 'no channels'}) → {'; '.join(reasons)}")
         prior = None
         if not review_withheld:
@@ -3297,43 +3318,39 @@ def flag_for_human_review(repo: str, number: int, pr: dict[str, Any], login: str
             cp = run(["gh", "pr", "comment", str(number), "--repo", repo, "--body", body], timeout=120)
             rec["comment"] = "posted" if cp.returncode == 0 else f"failed ({_one_line(cp.stderr or cp.stdout, 160)})"
         if "email" in channels:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            import human_actions
             title = pr.get("title") or (meta or {}).get("title") or ""
             author = pr_author(pr)
-            m = meta or {}
+            own = bool(login) and author.lower() == login.lower()
             if review_withheld:
                 note = ("No review was posted to GitHub (PR is not authored by you). "
                         "The full review is below so you can review it manually and handle the messaging.")
             else:
                 note = "The deep review already ran; this is the extra-eyes ping."
-            parts = [
-                f"The PR overseer flagged {repo}#{number} for a human second look.",
-                "",
-                title,
-                url,
-                "",
-            ]
-            if author:
-                parts.append(f"Author: {author}")
-            parts += [
-                f"Why: {'; '.join(reasons)}",
-                f"Size: +{m.get('additions', '?')} -{m.get('deletions', '?')} across {m.get('changedFiles', '?')} files",
-                f"Overseer verdict: {verdict or 'not available'}" + (f" ({reviewer})" if reviewer else ""),
-            ]
-            if review_path:
-                parts.append(f"Local review file: {review_path}")
-            parts += ["", note]
-            if hold_note:
-                parts += ["", hold_note]
-            if review_body and review_body.strip():
-                parts += ["", "--- Full review ---", "", review_body.strip()]
-            ebody = "\n".join(parts) + "\n"
+            action_links = human_actions.build_email_action_links(
+                hr, repo=repo, number=number, head=head,
+                review_withheld=review_withheld, merge_held=held, own=own,
+            )
+            ebody, html_body = human_actions.render_human_review_email_parts(
+                repo=repo, number=number, title=title, url=url, author=author,
+                reasons=reasons, meta=meta, verdict=verdict, reviewer=reviewer,
+                review_path=review_path, note=note, hold_note=hold_note,
+                review_body=review_body, review_withheld=review_withheld,
+                merge_held=held, action_links=action_links,
+                ttl_hours=float(hr.get("action_token_ttl_hours") or human_actions.DEFAULT_TOKEN_TTL_HOURS),
+            )
             if held:
                 subj = f"[overseer] Merge held, needs human review: {repo}#{number} {title}"
             elif review_withheld:
                 subj = f"[overseer] Review not posted, needs human review: {repo}#{number} {title}"
             else:
                 subj = f"[overseer] Needs human review: {repo}#{number} {title}"
-            rec["email"] = send_human_review_email(hr, subj[:200], ebody)
+            if html_body is not None:
+                rec["email"] = send_human_review_email(hr, subj[:200], ebody, html_body=html_body)
+            else:
+                rec["email"] = send_human_review_email(hr, subj[:200], ebody)
         else:
             rec["email"] = "off (channels)"
         for k in ("label", "comment", "email"):
@@ -5689,6 +5706,13 @@ def main() -> int:
     parser.add_argument("--test-email", action="store_true",
                         help="Send ONE test email to tiers.json human_review.email_to via the configured "
                              "transport and report whether it worked (no lock, no reviews)")
+    parser.add_argument("--serve-actions", action="store_true",
+                        help="Run the HTTP server for one-click needs-human-review email action buttons "
+                             "(tiers.json human_review.action_listen_host/port; no lock, no reviews)")
+    parser.add_argument("--host", default=None,
+                        help="With --serve-actions: override listen host (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None,
+                        help="With --serve-actions: override listen port (default 8787)")
     parser.add_argument("--clear-harness-auth", metavar="HARNESS_ID", default=None,
                         help="Clear stored login-alert state and cooldown for HARNESS_ID (or 'all') in "
                              "harnesses.json after logging back in (no lock, no reviews)")
@@ -5738,13 +5762,21 @@ def main() -> int:
         if (args.repo and args.repo.lower() != u_repo.lower()) or (args.pr is not None and args.pr != u_num):
             parser.error(f"--repo/--pr conflict with the PR URL ({u_repo}#{u_num})")
         for flag in ("dependabot", "test_refactor", "sync_labels", "address_feedback", "release_human_review",
-                     "test_email", "clear_harness_auth", "check_harness_auth"):
+                     "test_email", "serve_actions", "clear_harness_auth", "check_harness_auth"):
             if getattr(args, flag):
                 parser.error(f"a PR URL can't be combined with --{flag.replace('_', '-')}")
         args.repo, args.pr, args.force = u_repo, u_num, True
         URL_RUN = True
     if args.test_email:
         return test_email_cli()
+    if args.serve_actions:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        import human_actions
+        return human_actions.serve_actions_cli(
+            host=args.host, port=args.port,
+            repos_path=args.repos_config,
+        )
     if args.clear_harness_auth:
         return clear_harness_auth_cli(args.clear_harness_auth, args.harnesses_config or HARNESSES_PATH)
     if args.check_harness_auth:

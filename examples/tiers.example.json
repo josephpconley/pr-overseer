@@ -150,6 +150,11 @@
       "breaking",
       "breaking-change"
     ],
-    "hold_merge": true
+    "hold_merge": true,
+    "action_base_url": null,
+    "action_listen_host": "127.0.0.1",
+    "action_listen_port": 8787,
+    "action_secret_file": "~/.config/pr-overseer/action-secret",
+    "action_token_ttl_hours": 168
   }
 }

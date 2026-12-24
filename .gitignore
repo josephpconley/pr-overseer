@@ -11,6 +11,7 @@
 !/test-refactor-run.sh
 !/cron-run.sh
 !/health.py
+!/human_actions.py
 !/comment_triggers.py
 !/comment-trigger-run.sh
 !/stats.py

@@ -276,6 +276,25 @@ flagged PRs by other authors and `an APPROVE verdict would be a SOFT approval` f
 Code: `human_review_reason()`, `soft_approval_reason()`, `withheld_human_review_by()`, `submit_github_review(soft_why=…)`,
 `post_review_comment(soft_why=…)`.
 
+### One-click email action buttons (`human_actions.py`)
+
+When `human_review.action_base_url` is set in `tiers.json` (e.g. `"https://your-host.ts.net"`), needs-human-review emails are sent as HTML (`multipart/alternative`, with plain-text fallback) containing signed, single-use, expiring one-click buttons:
+
+- **Withheld non-own PRs**: **Approve & Post Review** and **Request Changes & Post Review** — populates the saved review body onto GitHub (`gh pr review --approve` / `--request-changes`), stamps `cleared_at` in `HUMAN-PR-<N>.json`, and updates the `overseer: ` PR state label. Fails closed if the PR is closed/merged or new commits pushed since the review (`expected_head` check).
+- **Own held PRs (`hold_merge`)**: **Release Hold & Merge** (releases the hold and runs `admin_merge()` through `ci_merge_gate()`) and **Release Hold Only**.
+
+Setup:
+
+```bash
+# 1. Start the action HTTP server (binds 127.0.0.1:8787 by default; auto-creates mode-600 secret at ~/.config/pr-overseer/action-secret)
+cd ~/workspace/ai/pr-overseer && python3 review.py --serve-actions
+
+# 2. Expose port 8787 over HTTPS (e.g. Tailscale Funnel or reverse proxy) and set that URL in tiers.json:
+#    "action_base_url": "https://your-machine.your-tailnet.ts.net"
+```
+
+Security: `GET /human-review/action?token=…` is read-only (protects against email link scanners/prefetchers); an interactive browser immediately auto-POSTs the HMAC-SHA256 token via `fetch()` and renders the result, recording the `jti` in `logs/human-actions.json` so refreshes are idempotent. Tests: `python3 test_human_actions.py`.
+
 ### No self-mentions in PR titles / descriptions (added 2026-11-18)
 
 The overseer never mentions itself (or harness/model/bot attribution) in a PR title or description:
