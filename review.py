@@ -5,6 +5,8 @@ Writes .reviews/PR-<N>.md locally, then posts that review on GitHub: APPROVE (wi
 
 Merging is controlled per repo by repos.json "review_mode":
   - "review" (default): proper review. Only submits the GitHub review. Never merges.
+    Your own PR (e.g. via --pr / URL / "/overseer review"): the review is posted as a
+    "**Overseer self-review" comment (GitHub rejects self APPROVE/REQUEST_CHANGES). Never merges.
   - "self_review": for PRs authored by github_login, VERDICT APPROVE → post the review
     as a PR comment (GitHub refuses self-approval) and, when merge_on_approve is true
     (default), admin-merge with "merge_method" (default squash). REQUEST_CHANGES,
@@ -4392,8 +4394,11 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
             else:
                 if soft_why is not None:
                     print(f"    soft approval: flagged for human review ({soft_why}); APPROVE posted as a comment")
-                if mode == "self_review" and own:
-                    # Self-approval/request-changes is rejected by GitHub → comment instead.
+                if own:
+                    # Own PR (self_review, or review mode via --pr / URL / "/overseer review"):
+                    # GitHub rejects both self APPROVE and self REQUEST_CHANGES → post a
+                    # "**Overseer self-review — VERDICT: X**" comment instead. Posting only:
+                    # merge eligibility stays plan_action(), which merges only in self_review.
                     ok, detail = post_review_comment(repo, number, verdict, body, reviewed_sha=reviewed_sha,
                                                      soft_why=soft_why)
                 else:
@@ -6116,6 +6121,9 @@ def main() -> int:
                                 "on REQUEST_CHANGES: comment only")
                     else:
                         plan = "own draft PR: comment only, no merge"
+                elif pr_author(pr).lower() == login.lower():
+                    plan = ("own PR in review mode: post review as a comment "
+                            "(GitHub rejects APPROVE/REQUEST_CHANGES on your own PR), never merge")
                 else:
                     plan = "submit review only, never merge"
                 print(f"  would review PR #{pr['number']} by {pr_author(pr) or '?'}: {pr['title']} → {plan}")

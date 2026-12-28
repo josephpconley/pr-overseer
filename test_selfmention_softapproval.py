@@ -219,10 +219,14 @@ class ReviewOneIntegration(base.Base):
 
     def test_flagged_own_pr_review_mode_is_soft(self):
         seen = {}
-        def submit(repo, n, verdict, body, soft_why=None, reviewed_sha=None):
-            seen.update(verdict=verdict, soft_why=soft_why); return True, "x"
-        with mock.patch.object(rv, "submit_github_review", side_effect=submit):
+        # Own PR: posted as a "**Overseer self-review" comment (GitHub rejects self APPROVE), with the soft note.
+        def post(repo, n, verdict, body, reviewed_sha=None, soft_why=None):
+            seen.update(verdict=verdict, soft_why=soft_why); return True, "COMMENT"
+        submit = mock.Mock(return_value=(True, "x"))
+        with mock.patch.object(rv, "post_review_comment", side_effect=post), \
+             mock.patch.object(rv, "submit_github_review", submit):
             log = self.run_one(RISKY, mode="review", own=True)
+        submit.assert_not_called()
         self.assertEqual(seen["verdict"], "APPROVE"); self.assertIn("hard-risk path", seen["soft_why"])
         self.assertIn("soft approval", log)
 
