@@ -4361,6 +4361,7 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
         # Hard exclusion: the model that made the most recent commit never reviews it.
         print(f"    {describe_latest_commit(exclude, last_info)}")
         tried: list[str] = []
+        no_verdict: list[str] = []   # harnesses whose output had no valid VERDICT line
         while True:
             harness_data = load_json(harnesses_path)
             avail = available_harnesses(harness_data)
@@ -4379,6 +4380,10 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                 else:
                     print("    ! all harnesses failed for this PR", file=sys.stderr)
                     outcome.append("error (all harnesses failed)")
+                    if no_verdict:
+                        print(f"    ! no usable verdict from any harness ({', '.join(no_verdict)} returned no "
+                              f"VERDICT line); nothing posted, retry next run", file=sys.stderr)
+                        outcome.append("no usable verdict from any harness; nothing posted")
                 return None
             # Prefer a harness that did not author the PR; fall back to normal order.
             h, pick_why = pick_harness(candidates, avoid, harness_data.get("harnesses", []), tried)
@@ -4435,11 +4440,13 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
             print(f"    verdict_parse_preview={parse_verdict(body)!r}")
             verdict = parse_verdict(body)
             if verdict is None:
-                # Fail closed: blockers unknown → request changes rather than silent approve
-                print("    ! no VERDICT line from harness; defaulting to REQUEST_CHANGES", file=sys.stderr)
-                verdict = "REQUEST_CHANGES"
-                if "VERDICT:" not in body:
-                    body = body.rstrip() + "\n\nVERDICT: REQUEST_CHANGES\n"
+                # No valid verdict → unfinished review (Dec 28, 2026, Joe). Never invent a verdict:
+                # fail over to the next harness; if none finishes, nothing is saved or posted and the
+                # next tick retries. Nothing is ever approved without an explicit VERDICT: APPROVE.
+                print(f"    ! {hid} returned no VERDICT line; treating review as unfinished; trying next harness",
+                      file=sys.stderr)
+                no_verdict.append(hid)
+                continue
             cutoff = cutoff_review_reason(body, verdict)
             if cutoff:
                 print(f"    ! {hid} returned cut-off review ({cutoff}); trying next harness", file=sys.stderr)
