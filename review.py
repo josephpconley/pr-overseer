@@ -3480,6 +3480,79 @@ def body_without_verdict(body: str) -> str:
     return VERDICT_RE.sub("", body or "").rstrip() + "\n"
 
 
+# --- Cut-off / narration-only review guard (Arverum/mushin#63, Dec 28, 2026) ----
+# A harness can exit 0 and still emit only mid-run progress narration ("I'll review...",
+# "First I'm reading...", "Next I'll check...") plus a VERDICT line, with no findings.
+# mushin#63 did exactly that (Cursor grok-4.7-high) and the two narration lines were posted
+# as CHANGES_REQUESTED. Such a body is rejected here so the harness loop fails over instead
+# of posting it. Finished reviews that merely start with narration (e.g. mushin PR-19) and
+# concise approvals/prose change requests are kept.
+
+_EMPTY_REVIEW_PLACEHOLDER = "(empty review output)"
+
+# One sentence of forward-looking progress talk, first person.
+_PROGRESS_SENTENCE_RE = re.compile(
+    r"^(?:"
+    r"(?:first|next|then|now|after that|afterwards)\b[,:]?\s+"
+    r")?"
+    r"(?:"
+    r"i(?:'ll| will| shall)\s+(?:now\s+|then\s+|next\s+)?(?:review|read|check|inspect|look|examine|verify|trace|compare|confirm|start|begin|scan|audit|see|go through|walk)\b"
+    r"|i(?:'m| am)\s+(?:now\s+)?(?:going to\s+)?(?:review|read|check|inspect|look|examine|verify|trace|compare|confirm|start|begin|scan|reviewing|reading|checking|inspecting|looking|examining|verifying|tracing|comparing|starting|beginning|scanning)\b"
+    r"|let me\s+(?:now\s+)?(?:review|read|check|inspect|look|examine|verify|trace|compare|confirm|start|begin|scan|see|go through)\b"
+    r"|let(?:'s| us)\s+(?:now\s+)?(?:review|read|check|inspect|look|examine|verify|start|begin)\b"
+    r"|(?:checking|reading|inspecting|reviewing|looking at|examining)\b"
+    r")",
+    re.I,
+)
+
+_STRUCTURED_FINDING_RE = re.compile(
+    r"(?m)^\s{0,3}(?:#{1,6}\s+\S|[-*+]\s+\S|\d+[.)]\s+\S|>\s+\S)"
+    r"|^\s*\*\*(?:blocking|important|nits?|findings?|summary|issues?)\b",
+    re.I,
+)
+
+
+def _norm_review_text(s: str) -> str:
+    return (s or "").replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")
+
+
+def _review_sentences(text: str) -> list[str]:
+    # Split on newlines and sentence ends, including glued "rules.The" joins seen in Cursor output.
+    parts = re.split(r"(?:\n+|(?<=[.!?])(?:\s+|(?=[A-Z\"'(\[])))", text)
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def _is_progress_sentence(sentence: str) -> bool:
+    s = _norm_review_text(sentence).strip().lstrip("*_ ").strip()
+    return bool(_PROGRESS_SENTENCE_RE.match(s))
+
+
+def cutoff_review_reason(body: str, verdict: str) -> str | None:
+    """Why this harness body is a cut-off / narration-only review, or None if it looks finished.
+
+    - REQUEST_CHANGES with an empty body (after removing VERDICT lines) is rejected.
+    - A body whose sentences are all progress narration is rejected (any verdict).
+    - A body whose last sentence is forward-looking progress narration, with no structured
+      findings (headings, bullets, numbered items), is rejected: the run stopped mid-review.
+    """
+    clean = body_without_verdict(body or "").strip()
+    if clean == _EMPTY_REVIEW_PLACEHOLDER:
+        clean = ""
+    if not clean:
+        if (verdict or "").upper() == "REQUEST_CHANGES":
+            return "empty body"
+        return None
+    sentences = _review_sentences(clean)
+    if sentences and all(_is_progress_sentence(s) for s in sentences):
+        return "narration only, no findings"
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", clean) if p.strip()]
+    last_para_sentences = _review_sentences(paragraphs[-1]) if paragraphs else []
+    ends_in_progress = bool(last_para_sentences) and _is_progress_sentence(last_para_sentences[-1])
+    if ends_in_progress and not _STRUCTURED_FINDING_RE.search(clean):
+        return "ends with progress narration and has no structured findings"
+    return None
+
+
 REVIEW_MODES = ("review", "self_review")
 MERGE_METHODS = ("squash", "merge", "rebase")
 
@@ -4367,6 +4440,10 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                 verdict = "REQUEST_CHANGES"
                 if "VERDICT:" not in body:
                     body = body.rstrip() + "\n\nVERDICT: REQUEST_CHANGES\n"
+            cutoff = cutoff_review_reason(body, verdict)
+            if cutoff:
+                print(f"    ! {hid} returned cut-off review ({cutoff}); trying next harness", file=sys.stderr)
+                continue
             # Persist under the main clone so the artifact survives worktree removal.
             path = write_review(
                 repo_path, repo, pr, hid, body,
