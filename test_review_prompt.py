@@ -210,6 +210,23 @@ class ThreeWayVerdictAndKeepLineTests(unittest.TestCase):
         self.assertIn("--comment", cmd)
         posted = cmd[cmd.index("--body") + 1]
         self.assertTrue(posted.startswith("touches protected paths: owner review required\nVerdict: comment"))
+        self.assertIn("> **Overseer verdict:** **APPROVE (manual action needed)**", posted)
+
+    def test_comment_verdict_callout_variants_and_ci_rollup_dedup(self):
+        self.assertIn("APPROVE (manual action needed)", rv.comment_verdict_callout("## Holds the merge\nNothing holds.\n"))
+        self.assertIn("NEEDS OWNER ANSWER", rv.comment_verdict_callout("## Holds the merge\nNothing holds.\n\n## For the owner\n- Q\n"))
+        self.assertIn("VERIFY BEFORE APPROVING", rv.comment_verdict_callout("## Holds the merge\nNothing holds.\n\n## Not verified\n- `possible hold`\n"))
+        self.assertIn("REQUEST_CHANGES", rv.comment_verdict_callout("## Holds the merge\n1. Bug here.\n"))
+
+        rollup = [
+            {"name": "ci-result", "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "2026-12-28T10:00:00Z"},
+            {"name": "platform tests", "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-28T11:00:00Z"},
+            {"name": "ci-result", "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-28T11:05:00Z"},
+        ]
+        summary = rv._summarize_pr_ci_for_prompt(rollup)
+        self.assertIn("Overall: green", summary)
+        self.assertIn("- ci-result: SUCCESS", summary)
+        self.assertNotIn("FAILURE", summary)
 
     def test_post_review_comment_keep_verdict_line_uses_hidden_marker_and_is_recognized(self):
         body = "platform only, no protected path\nVerdict: approve\n\n## Holds the merge\nNothing holds.\n"

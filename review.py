@@ -863,14 +863,33 @@ def fetch_changed_files_status(wt: Path | None, base_ref: str | None,
     return "\n".join(paths) if paths else ""
 
 
+def _dedupe_ci_rollup(rollup: list[Any]) -> list[dict[str, Any]]:
+    """Keep only the latest entry per check name (GitHub statusCheckRollup includes older re-runs)."""
+    latest: dict[str, tuple[int, str, dict[str, Any]]] = {}
+    for idx, item in enumerate(rollup):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("context") or "(unnamed)").strip()
+        ts = str(item.get("completedAt") or item.get("startedAt") or item.get("createdAt") or "")
+        key = name.lower()
+        prev = latest.get(key)
+        if prev is None:
+            latest[key] = (idx, ts, item)
+        elif ts and prev[1]:
+            if ts >= prev[1]:
+                latest[key] = (idx, ts, item)
+        else:
+            latest[key] = (idx, ts, item)
+    return [entry[2] for entry in sorted(latest.values(), key=lambda x: x[0])]
+
+
 def _summarize_pr_ci_for_prompt(rollup: Any) -> str:
     if not isinstance(rollup, list) or not rollup:
         return ""
-    ci = summarize_ci(rollup, None)
-    lines = [f"Overall: {ci_label(ci)}"]
-    for item in rollup[:60]:
-        if not isinstance(item, dict):
-            continue
+    deduped = _dedupe_ci_rollup(rollup)
+    ci = summarize_ci(deduped, None)
+    lines = [f"Overall: {ci_label(ci)} (latest run per check)"]
+    for item in deduped[:60]:
         name = item.get("name") or item.get("context") or "(unnamed)"
         st = (item.get("conclusion") or item.get("status") or item.get("state") or "?").upper()
         lines.append(f"  - {name}: {st}")
@@ -4340,6 +4359,32 @@ def plan_action(mode: str, verdict: str | None, pr: dict[str, Any], login: str,
     return "review"
 
 
+def comment_verdict_callout(body: str) -> str:
+    """One-line actionable summary appended to COMMENT reviews so humans immediately know how to act."""
+    text = body or ""
+    if "> **Overseer verdict:**" in text:
+        return ""
+    # Check whether "## Holds the merge" contains anything besides "Nothing holds."
+    holds_m = re.search(r"(?mi)^##\s+Holds the merge\s*\n(.*?)(?=\n##\s+|\Z)", text, re.S)
+    has_holds = False
+    if holds_m:
+        sec = holds_m.group(1).strip()
+        if sec and not re.fullmatch(r"nothing holds\.?", sec, re.I):
+            has_holds = True
+    has_possible_hold = bool(re.search(r"\bpossible hold\b", text, re.I))
+    has_owner_q = bool(
+        re.search(r"(?mi)^##\s+For the owner\b", text)
+        or re.search(r"owner answer needed before merge", text, re.I)
+    )
+    if has_holds:
+        return '> **Overseer verdict:** **REQUEST_CHANGES** — blockers listed under "Holds the merge" (posted as Comment).'
+    if has_possible_hold:
+        return '> **Overseer verdict:** **VERIFY BEFORE APPROVING** — no confirmed blockers, but check the `possible hold` under "Not verified" first.'
+    if has_owner_q:
+        return '> **Overseer verdict:** **NEEDS OWNER ANSWER** — no code blockers, but resolve "For the owner" before manual approval.'
+    return "> **Overseer verdict:** **APPROVE (manual action needed)** — no blockers found; posted as Comment only because this PR requires manual/owner review."
+
+
 def _clean_body(body: str, *, keep_verdict_line: bool = False) -> str:
     raw = (body or "").strip() if keep_verdict_line else body_without_verdict(body).strip()
     clean = raw or "(no written findings)"
@@ -4359,6 +4404,10 @@ def post_review_comment(repo: str, number: int, verdict: str, body: str,
     <!-- overseer-self-review: verdict=... --> marker is appended instead of the visible header."""
     if keep_verdict_line:
         clean = _clean_body(body, keep_verdict_line=True)
+        if verdict == "COMMENT":
+            callout = comment_verdict_callout(clean)
+            if callout:
+                clean += f"\n\n{callout}"
         if soft_why is not None and verdict == "APPROVE":
             clean += (f"\n\n_Soft approval: flagged for human review ({soft_why}). Merge is held; "
                       "a human must give the actual approval._")
@@ -4372,6 +4421,10 @@ def post_review_comment(repo: str, number: int, verdict: str, body: str,
             clean += (f"_Soft approval: flagged for human review ({soft_why}). Merge is held; a human must give "
                       "the actual approval._\n\n")
         clean += _clean_body(body)
+        if verdict == "COMMENT":
+            callout = comment_verdict_callout(clean)
+            if callout:
+                clean += f"\n\n{callout}"
         clean = github_links_only(clean, repo, reviewed_sha, number)
         if reviewed_sha:
             clean += f"\n\n<!-- overseer-reviewed-sha: {reviewed_sha} -->"
@@ -4485,7 +4538,12 @@ def submit_github_review(repo: str, number: int, verdict: str, body: str, *,
         event, flag = "APPROVE", "--approve"
     else:
         event, flag = "REQUEST_CHANGES", "--request-changes"
-    clean = github_links_only(_clean_body(body, keep_verdict_line=keep_verdict_line), repo, reviewed_sha, number)
+    clean = _clean_body(body, keep_verdict_line=keep_verdict_line)
+    if verdict == "COMMENT":
+        callout = comment_verdict_callout(clean)
+        if callout:
+            clean += f"\n\n{callout}"
+    clean = github_links_only(clean, repo, reviewed_sha, number)
     cp = run(
         ["gh", "pr", "review", str(number), "--repo", repo, flag, "--body", clean],
         timeout=120,
