@@ -398,12 +398,18 @@ class PerRepoTierRulesAndClassifierTests(unittest.TestCase):
         }
         self.assertEqual(rv.classify_rules(meta_nested, "", eff["rules"])[0], "everyday")
 
-        # Small non-protected platform change -> everyday
+        # Small non-protected platform change -> everyday by default
         meta_small = {
             "files": [{"path": "apps/platform/satori/ui_helper.py", "additions": 5, "deletions": 2}],
             "additions": 5, "deletions": 2, "changedFiles": 1, "labels": [],
         }
         self.assertEqual(rv.classify_rules(meta_small, "", eff["rules"])[0], "everyday")
+
+        # Setting tier_rules small_max_lines=0 disables the small-diff shortcut so code goes to classifier,
+        # while docs-only PRs still hit everyday_globs
+        eff_no_small = rv.effective_tiers_config(base_tiers, dict(entry, tier_rules={"small_max_lines": 0, "small_max_files": 0}))
+        self.assertIsNone(rv.classify_rules(meta_small, "", eff_no_small["rules"])[0])
+        self.assertEqual(rv.classify_rules(meta_nested, "", eff_no_small["rules"])[0], "everyday")
 
     def test_custom_classifier_prompt_and_cache_fingerprint(self):
         base_tiers = json.loads((HERE / "examples" / "tiers.example.json").read_text(encoding="utf-8"))

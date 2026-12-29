@@ -2999,8 +2999,9 @@ def classify_rules(meta: dict[str, Any], diff: str, rules: dict[str, Any]) -> tu
     ev_globs = rules.get("everyday_globs") or []
     if ev_globs and lines <= doc_max and all(any(_glob_hit(p, g) for g in ev_globs) for p in paths):
         return "everyday", f"docs/config-only ({nfiles} files, {lines} lines)"
-    sm_l, sm_f = int(rules.get("small_max_lines") or 40), int(rules.get("small_max_files") or 3)
-    if lines <= sm_l and nfiles <= sm_f:
+    sm_l = int(rules["small_max_lines"]) if rules.get("small_max_lines") is not None else 40
+    sm_f = int(rules["small_max_files"]) if rules.get("small_max_files") is not None else 3
+    if sm_l > 0 and sm_f > 0 and lines <= sm_l and nfiles <= sm_f:
         return "everyday", f"small diff (+{adds} -{dels}, {nfiles} files)"
     return None, f"mid-size (+{adds} -{dels}, {nfiles} files)"
 
