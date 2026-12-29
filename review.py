@@ -649,18 +649,22 @@ def remove_created_stubs(created: list[str]) -> list[str]:
     return removed
 
 
-def _is_stub_content(p: Path) -> bool:
-    """True when p is byte-identical to an overseer stub / shim (skip it in nested context)."""
-    try:
-        b = p.read_bytes()
-    except OSError:
-        return False
+def _is_stub_bytes(b: bytes) -> bool:
     cands = [GEMINI_CLAUDE_SHIM.encode()]
     for n in STUB_NAMES:
         sp = STUBS / n
         if sp.exists():
             cands.append(sp.read_bytes())
     return b in cands
+
+
+def _is_stub_content(p: Path) -> bool:
+    """True when p is byte-identical to an overseer stub / shim (skip it in nested context)."""
+    try:
+        b = p.read_bytes()
+    except OSError:
+        return False
+    return _is_stub_bytes(b)
 
 
 DIFF_PATH_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$", re.M)
@@ -736,6 +740,262 @@ def read_context(repo_path: Path, changed_files: list[str] | None = None) -> str
     return "\n".join(parts + nested)
 
 
+def _resolve_base_ref(wt: Path, base_ref: str | None = None) -> str | None:
+    """Resolve the PR's base branch ref in `wt` (prefers origin/<base_ref>)."""
+    candidates: list[str] = []
+    if base_ref and base_ref.strip():
+        b = base_ref.strip()
+        candidates.append(b if b.startswith("origin/") else f"origin/{b}")
+        candidates.append(b)
+    candidates.extend(["origin/HEAD", "origin/main", "origin/master"])
+    for ref in candidates:
+        probe = run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=wt, timeout=30)
+        if probe.returncode == 0 and (probe.stdout or "").strip():
+            return ref
+    return None
+
+
+def _git_show_text(wt: Path, ref: str, rel_path: str) -> str | None:
+    cp = run(["git", "show", f"{ref}:{rel_path}"], cwd=wt, timeout=30)
+    if cp.returncode != 0:
+        return None
+    return cp.stdout or ""
+
+
+def read_context_from_base(wt: Path, base_ref: str | None, changed_files: list[str] | None = None) -> str:
+    """Read root & app-level AGENTS.md / CLAUDE.md / REVIEW.md / GEMINI.md from the base branch.
+
+    Prevents PR edits to instruction files from altering the review rules. Falls back to
+    `read_context(wt, changed_files)` if the base ref cannot be resolved in `wt`.
+    """
+    ref = _resolve_base_ref(wt, base_ref)
+    if not ref:
+        print("    ! context_from_base: could not resolve base ref; falling back to worktree context",
+              file=sys.stderr)
+        return read_context(wt, changed_files)
+
+    guide_basenames = {"AGENTS.md", "REVIEW.md", "CLAUDE.md", "GEMINI.md"}
+    modified_guides = [
+        f for f in (changed_files or [])
+        if Path(f).name in guide_basenames
+    ]
+    parts: list[str] = []
+    if modified_guides:
+        parts.append(
+            f"=== BASE-BRANCH RULES NOTE ===\n"
+            f"All AGENTS.md / CLAUDE.md guides below were loaded from base branch ({ref}) because "
+            f"this PR modifies: {', '.join(modified_guides)}. Judge the PR by these base-branch rules.\n"
+        )
+
+    seen_text: set[str] = set()
+    pointers = {"@AGENTS.md", "@./AGENTS.md", "@CLAUDE.md", "@./CLAUDE.md"}
+    for name in ("AGENTS.md", "REVIEW.md", "CLAUDE.md", "GEMINI.md"):
+        text = _git_show_text(wt, ref, name)
+        if text is None:
+            continue
+        stripped = text.strip()
+        if not stripped or stripped in seen_text or stripped in pointers or _is_stub_bytes(text.encode("utf-8", "replace")):
+            continue
+        seen_text.add(stripped)
+        parts.append(f"=== {name} (base branch {ref}) ===\n{text}\n")
+
+    # Discover all nested AGENTS.md / CLAUDE.md on the base branch; prioritize guides above changed files,
+    # then other app-level guides (so every app's guide is available even when only one app changed).
+    tree_cp = run(["git", "ls-tree", "-r", "--name-only", ref], cwd=wt, timeout=60)
+    all_nested: list[str] = []
+    if tree_cp.returncode == 0:
+        for line in (tree_cp.stdout or "").splitlines():
+            p = line.strip()
+            if "/" in p and Path(p).name in NESTED_GUIDE_NAMES:
+                all_nested.append(p)
+
+    changed_ancestors: set[str] = set()
+    for f in changed_files or []:
+        d = Path(f).parent
+        while d != Path("."):
+            changed_ancestors.add(d.as_posix())
+            d = d.parent
+
+    all_nested.sort(key=lambda p: (
+        0 if Path(p).parent.as_posix() in changed_ancestors else 1,
+        p.count("/"),
+        p,
+    ))
+
+    nested: list[str] = []
+    used = 0
+    for rel in all_nested:
+        if len(nested) >= NESTED_CONTEXT_MAX_FILES:
+            break
+        text = _git_show_text(wt, ref, rel)
+        if text is None:
+            continue
+        stripped = text.strip()
+        if not stripped or stripped in seen_text or stripped in pointers or _is_stub_bytes(text.encode("utf-8", "replace")):
+            continue
+        room = NESTED_CONTEXT_MAX_CHARS - used
+        if room <= 200:
+            break
+        if len(text) > room:
+            text = text[:room] + f"\n… [nested guide truncated; cap {NESTED_CONTEXT_MAX_CHARS} chars]\n"
+        seen_text.add(stripped)
+        used += len(text)
+        nested.append(f"=== {rel} (base branch {ref}) ===\n{text}\n")
+
+    return "\n".join(parts + nested)
+
+
+def fetch_changed_files_status(wt: Path | None, base_ref: str | None,
+                               meta: dict[str, Any] | None = None, diff: str = "") -> str:
+    """Complete changed-path list including renames/deletes (`git diff --name-status -M`), never truncated with diff."""
+    if wt is not None:
+        ref = _resolve_base_ref(wt, base_ref)
+        if ref:
+            cp = run(["git", "diff", "--name-status", "-M", f"{ref}...HEAD"], cwd=wt, timeout=60)
+            if cp.returncode == 0 and (cp.stdout or "").strip():
+                return (cp.stdout or "").strip()
+    files = [f for f in ((meta or {}).get("files") or []) if isinstance(f, dict) and f.get("path")]
+    if files:
+        return "\n".join(
+            f"{f['path']} (+{f.get('additions', 0)} -{f.get('deletions', 0)})" for f in files
+        )
+    paths = changed_paths_from_diff(diff)
+    return "\n".join(paths) if paths else ""
+
+
+def _summarize_pr_ci_for_prompt(rollup: Any) -> str:
+    if not isinstance(rollup, list) or not rollup:
+        return ""
+    ci = summarize_ci(rollup, None)
+    lines = [f"Overall: {ci_label(ci)}"]
+    for item in rollup[:60]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name") or item.get("context") or "(unnamed)"
+        st = (item.get("conclusion") or item.get("status") or item.get("state") or "?").upper()
+        lines.append(f"  - {name}: {st}")
+    out = "\n".join(lines)
+    return out[:3000] + ("\n… [CI checks truncated]" if len(out) > 3000 else "")
+
+
+def fetch_pr_prompt_extras(repo: str, number: int, login: str,
+                           *, pr: dict[str, Any] | None = None,
+                           meta: dict[str, Any] | None = None) -> dict[str, str]:
+    """Fetch PR description, commits, CI check status, and prior review + comments for custom prompts.
+
+    Best-effort single `gh pr view` call; returns partial/empty fields on failure and never blocks a review.
+    """
+    out = {"body": "", "commits": "", "ci_status": "", "previous_review": ""}
+    cp = run(
+        ["gh", "pr", "view", str(number), "--repo", repo, "--json",
+         "body,commits,reviews,comments,statusCheckRollup"],
+        timeout=60,
+    )
+    data: dict[str, Any] = {}
+    if cp.returncode == 0:
+        try:
+            loaded = json.loads(cp.stdout or "{}")
+            if isinstance(loaded, dict):
+                data = loaded
+        except json.JSONDecodeError:
+            data = {}
+
+    raw_body = data.get("body")
+    if raw_body is None:
+        raw_body = (meta or {}).get("body") or (pr or {}).get("body") or ""
+    body_s = str(raw_body or "").strip()
+    if len(body_s) > 16000:
+        body_s = body_s[:16000] + "\n… [PR description truncated at 16000 chars]"
+    out["body"] = body_s
+
+    commits = data.get("commits") or []
+    if isinstance(commits, list) and commits:
+        clines: list[str] = []
+        for c in commits[-100:]:
+            if not isinstance(c, dict):
+                continue
+            oid = str(c.get("oid") or "")[:10]
+            headline = str(c.get("messageHeadline") or "").strip()
+            authors = c.get("authors") or []
+            who = ""
+            if isinstance(authors, list) and authors and isinstance(authors[0], dict):
+                who = str(authors[0].get("login") or authors[0].get("name") or "").strip()
+            clines.append(f"- {oid} {headline}" + (f" ({who})" if who else ""))
+        c_text = "\n".join(clines)
+        if len(c_text) > 8000:
+            c_text = c_text[:8000] + "\n… [commits truncated]"
+        out["commits"] = c_text
+
+    out["ci_status"] = _summarize_pr_ci_for_prompt(data.get("statusCheckRollup"))
+
+    # Prior overseer review (for re-reviews) + any comments posted after it.
+    login_l = (login or "").lower()
+    if login_l and data:
+        def _who(x: dict[str, Any]) -> str:
+            a = x.get("author") or {}
+            return ((a.get("login") if isinstance(a, dict) else str(a)) or "").lower()
+
+        prior_events: list[dict[str, Any]] = []
+        for r in data.get("reviews") or []:
+            if not isinstance(r, dict):
+                continue
+            st = (r.get("state") or "").upper()
+            if _who(r) != login_l or st == "PENDING":
+                continue
+            prior_events.append({
+                "kind": f"review ({st})",
+                "at": str(r.get("submittedAt") or ""),
+                "sha": str(((r.get("commit") or {}).get("oid") if isinstance(r.get("commit"), dict) else "") or ""),
+                "body": str(r.get("body") or "").strip(),
+            })
+        for c in data.get("comments") or []:
+            if not isinstance(c, dict):
+                continue
+            cb = str(c.get("body") or "").strip()
+            if _who(c) != login_l:
+                continue
+            if cb.startswith(SELF_REVIEW_MARKER) or SELF_REVIEW_HIDDEN_RE.search(cb):
+                ms = REVIEWED_SHA_RE.search(cb)
+                prior_events.append({
+                    "kind": "self-review comment",
+                    "at": str(c.get("createdAt") or ""),
+                    "sha": ms.group(1) if ms else "",
+                    "body": cb,
+                })
+        prior_events.sort(key=lambda e: _parse_ts(e["at"]) or datetime.min.replace(tzinfo=timezone.utc))
+        if prior_events:
+            last = prior_events[-1]
+            last_ts = _parse_ts(last["at"])
+            prev_body = last["body"]
+            if len(prev_body) > 20000:
+                prev_body = prev_body[:20000] + "\n… [previous review truncated]"
+            sec = [
+                f"Previous overseer {last['kind']} at {last['at'] or '?'}"
+                + (f" (commit {last['sha'][:10]})" if last["sha"] else "") + ":",
+                prev_body,
+            ]
+            # Include any comments posted after the previous review so the reviewer sees replies/context
+            followups: list[str] = []
+            for c in data.get("comments") or []:
+                if not isinstance(c, dict):
+                    continue
+                cts = _parse_ts(c.get("createdAt"))
+                if last_ts and cts and cts <= last_ts:
+                    continue
+                who_c = _who(c) or "?"
+                cb = str(c.get("body") or "").strip()
+                if cb:
+                    followups.append(f"- @{who_c} ({c.get('createdAt') or '?'}):\n{cb[:2000]}")
+            if followups:
+                ft = "\n\n".join(followups)
+                if len(ft) > 8000:
+                    ft = ft[:8000] + "\n… [comments truncated]"
+                sec.append("\nComments since previous review:\n" + ft)
+            out["previous_review"] = "\n\n".join(sec)
+
+    return out
+
+
 def list_changes_requested_prs(repo: str, login: str) -> list[dict[str, Any]]:
     """Open non-draft PRs by others that login reviewed and that still carry a CHANGES_REQUESTED decision.
     Candidates only: existing_review_by(rereview=True) decides whether new commits since login's review
@@ -753,12 +1013,32 @@ def list_changes_requested_prs(repo: str, login: str) -> list[dict[str, Any]]:
     return [p for p in prs if not p.get("isDraft") and pr_author(p).lower() != login.lower()]
 
 
-def list_review_requested_prs(repo: str, login: str) -> list[dict[str, Any]]:
+def list_commented_prs(repo: str, login: str) -> list[dict[str, Any]]:
+    """Open non-draft PRs by others that login reviewed (used when rereview_on_comment=True so
+    COMMENTED reviews with new commits enter the candidate list)."""
+    cp = run(["gh", "pr", "list", "--repo", repo, "--state", "open", "--search",
+              "reviewed-by:@me", "--limit", "50", "--json",
+              "number,title,url,headRefName,baseRefName,isDraft,author,reviewRequests"])
+    if cp.returncode != 0:
+        print(f"  note: could not list reviewed PRs for {repo}: {(cp.stderr or '').strip()[:120]}")
+        return []
+    try:
+        prs = json.loads(cp.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+    return [p for p in prs if not p.get("isDraft") and pr_author(p).lower() != login.lower()]
+
+
+def list_review_requested_prs(repo: str, login: str, *, rereview_on_comment: bool = False) -> list[dict[str, Any]]:
     """PRs to consider for a review pass: those requesting login's review, plus PRs login already reviewed
-    with CHANGES_REQUESTED (they are re-reviewed only if commits landed since; see existing_review_by)."""
+    with CHANGES_REQUESTED (and COMMENTED when rereview_on_comment=True; re-reviewed only if commits landed
+    since — see existing_review_by)."""
     out = _list_review_requested_raw(repo, login)
     seen = {int(p["number"]) for p in out}
-    for pr in list_changes_requested_prs(repo, login):
+    extra = list_changes_requested_prs(repo, login)
+    if rereview_on_comment:
+        extra = extra + list_commented_prs(repo, login)
+    for pr in extra:
         if int(pr["number"]) not in seen:
             out.append(pr)
             seen.add(int(pr["number"]))
@@ -827,7 +1107,8 @@ def _list_review_requested_raw(repo: str, login: str) -> list[dict[str, Any]]:
     return out
 
 
-def list_candidate_prs(repo: str, login: str, mode: str) -> tuple[list[dict[str, Any]], str]:
+def list_candidate_prs(repo: str, login: str, mode: str,
+                       *, rereview_on_comment: bool = False) -> tuple[list[dict[str, Any]], str]:
     """PRs this repo should consider, plus the empty-list message.
 
     review: PRs requesting login's review.
@@ -835,9 +1116,12 @@ def list_candidate_prs(repo: str, login: str, mode: str) -> tuple[list[dict[str,
     login's review (other authors). Deduped by number, sorted.
     """
     if mode != "self_review":
-        return list_review_requested_prs(repo, login), "  (no open PRs requesting your review)"
+        prs = (list_review_requested_prs(repo, login, rereview_on_comment=True)
+               if rereview_on_comment else list_review_requested_prs(repo, login))
+        return prs, "  (no open PRs requesting your review)"
     own = list_self_review_prs(repo, login)
-    requested = list_review_requested_prs(repo, login)
+    requested = (list_review_requested_prs(repo, login, rereview_on_comment=True)
+                 if rereview_on_comment else list_review_requested_prs(repo, login))
     seen = {int(p["number"]) for p in own}
     out = list(own)
     for pr in requested:
@@ -2171,16 +2455,16 @@ def cite_files_rule(repo: str, head_sha: str | None) -> str:
             f"(single line: #L<n>). Plain `path:line` text is fine when unsure.")
 
 
-def build_prompt(repo: str, pr: dict[str, Any], context: str, diff: str, head_sha: str | None = None) -> str:
-    return f"""You are reviewing a pull request. Read-only on the codebase: do not edit files, do not commit, do not push. Do not call `gh` or post to GitHub yourself — the overseer will submit your review from the VERDICT line.
+DEFAULT_REVIEW_PROMPT = """\
+You are reviewing a pull request. Read-only on the codebase: do not edit files, do not commit, do not push. Do not call `gh` or post to GitHub yourself — the overseer will submit your review from the VERDICT line.
 
 Repository: {repo}
-PR #{pr['number']}: {pr['title']}
-URL: {pr['url']}
-Branch: {pr.get('headRefName')}
-Draft: {pr.get('isDraft')}
+PR #{number}: {title}
+URL: {url}
+Branch: {branch}
+Draft: {draft}
 
-Follow the project rules below. Rank findings by severity (blocking / important / nit). {cite_files_rule(repo, head_sha)} Cap nits at five.
+Follow the project rules below. Rank findings by severity (blocking / important / nit). {cite_files_rule} Cap nits at five.
 
 Decision rule (required):
 - If there is at least one **blocking** finding → end with exactly: VERDICT: REQUEST_CHANGES
@@ -2198,6 +2482,149 @@ Output shape:
 === PR DIFF ===
 {diff}
 """
+
+_REVIEW_PROMPT_PLACEHOLDERS = (
+    "repo", "number", "title", "url", "branch", "draft",
+    "head_sha", "cite_files_rule", "context", "diff",
+    "body", "changed_files", "commits", "previous_review", "ci_status",
+)
+_REVIEW_PROMPT_PLACEHOLDER_RE = re.compile(r"\{(" + "|".join(_REVIEW_PROMPT_PLACEHOLDERS) + r")\}")
+
+CUSTOM_PROMPT_RUNTIME_NOTE = (
+    "[Overseer runtime note: You are running read-only in a local worktree checkout of the PR head. "
+    "Do not edit files, commit, push, run tests/builds, or call `gh` — print your review text only; "
+    "the overseer submits it to GitHub based on your Verdict line.]"
+)
+CUSTOM_PROMPT_POINTER_TAIL = (
+    "Do not edit files. Do not call gh or post to GitHub. "
+    "Follow the review instructions, verdict, and output format in the brief exactly."
+)
+
+
+def _load_prompt_file(raw_path: str, *, base_dir: Path | None = None) -> tuple[str | None, Path]:
+    """Read a custom review prompt file. Relative paths resolve against `base_dir` (then ROOT)."""
+    p = Path(os.path.expanduser(raw_path.strip()))
+    if not p.is_absolute():
+        cand = (base_dir or ROOT) / p
+        p = cand if cand.is_file() or base_dir is None else (ROOT / p if (ROOT / p).is_file() else cand)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError as e:
+        print(f"  ! review_prompt_file {p} could not be read ({e}); falling back to default prompt",
+              file=sys.stderr)
+        return None, p
+    if not text.strip():
+        print(f"  ! review_prompt_file {p} is empty; falling back to default prompt", file=sys.stderr)
+        return None, p
+    return text, p
+
+
+def resolve_review_prompt(entry: dict[str, Any] | None, cfg: dict[str, Any] | None,
+                          *, base_dir: Path | None = None) -> tuple[str | None, str]:
+    """Resolve the review prompt template from repos.json (per-repo > top-level > built-in default).
+
+    Returns (template_or_None, source_label). None means use DEFAULT_REVIEW_PROMPT.
+    A repo entry can set `"review_prompt": false` (or `"review_prompt_file": false`) to opt out
+    of a top-level custom prompt and use the built-in default.
+    """
+    e = entry if isinstance(entry, dict) else {}
+    c = cfg if isinstance(cfg, dict) else {}
+
+    if e.get("review_prompt") is False or e.get("review_prompt_file") is False:
+        return None, "built-in default (repo opt-out)"
+
+    for scope, d in (("repo", e), ("global", c)):
+        inline = d.get("review_prompt")
+        fpath = d.get("review_prompt_file")
+        inline_s = inline if isinstance(inline, str) and inline.strip() else None
+        fpath_s = fpath.strip() if isinstance(fpath, str) and fpath.strip() else None
+        if inline_s and fpath_s:
+            print(f"  ! both review_prompt and review_prompt_file set ({scope}); using review_prompt",
+                  file=sys.stderr)
+        if inline_s:
+            return inline_s, f"{scope} inline"
+        if fpath_s:
+            text, resolved = _load_prompt_file(fpath_s, base_dir=base_dir)
+            if text is not None:
+                return text, f"{scope} file ({resolved})"
+            return None, "built-in default (fallback)"
+
+    return None, "built-in default"
+
+
+def build_prompt(repo: str, pr: dict[str, Any], context: str, diff: str, head_sha: str | None = None,
+                 *, prompt_template: str | None = None, body: str = "", changed_files: str = "",
+                 commits: str = "", previous_review: str = "", ci_status: str = "") -> str:
+    template = prompt_template if (isinstance(prompt_template, str) and prompt_template.strip()) else DEFAULT_REVIEW_PROMPT
+    is_custom = template is not DEFAULT_REVIEW_PROMPT
+    if is_custom and "verdict:" not in template.lower():
+        print("    ! custom review prompt does not mention 'Verdict:'; overseer needs "
+              "'Verdict: approve', 'Verdict: request changes', or 'Verdict: comment' to post reviews",
+              file=sys.stderr)
+
+    values = {
+        "repo": str(repo),
+        "number": str(pr["number"]),
+        "title": str(pr["title"]),
+        "url": str(pr["url"]),
+        "branch": str(pr.get("headRefName")),
+        "draft": str(pr.get("isDraft")),
+        "head_sha": str(head_sha or ""),
+        "cite_files_rule": cite_files_rule(repo, head_sha),
+        "context": context,
+        "diff": diff,
+        "body": body or "",
+        "changed_files": changed_files or "",
+        "commits": commits or "",
+        "previous_review": previous_review or "",
+        "ci_status": ci_status or "",
+    }
+    has_meta = any(f"{{{k}}}" in template for k in ("repo", "number", "title", "url"))
+    has_context = "{context}" in template
+    has_diff = "{diff}" in template
+    has_body = "{body}" in template
+    has_changed_files = "{changed_files}" in template
+    has_commits = "{commits}" in template
+    has_previous_review = "{previous_review}" in template
+    has_ci_status = "{ci_status}" in template
+
+    rendered = _REVIEW_PROMPT_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], template)
+    if is_custom:
+        low = template.lower()
+        if "do not edit files" not in low or "do not call `gh`" not in low:
+            rendered = CUSTOM_PROMPT_RUNTIME_NOTE + "\n\n" + rendered
+
+    tail: list[str] = []
+    if not has_meta:
+        meta_lines = [
+            f"Repository: {values['repo']}",
+            f"PR #{values['number']}: {values['title']}",
+            f"URL: {values['url']}",
+            f"Branch: {values['branch']}",
+            f"Draft: {values['draft']}",
+        ]
+        if values["head_sha"]:
+            meta_lines.append(f"Head SHA: {values['head_sha']}")
+        tail.append("\n".join(meta_lines))
+    if is_custom and not has_ci_status and values["ci_status"].strip():
+        tail.append("=== CI CHECKS ===\n" + values["ci_status"].strip())
+    if is_custom and not has_body and values["body"].strip():
+        tail.append("=== PR DESCRIPTION ===\n" + values["body"].strip())
+    if is_custom and not has_changed_files and values["changed_files"].strip():
+        tail.append("=== CHANGED FILES (name-status) ===\n" + values["changed_files"].strip())
+    if is_custom and not has_commits and values["commits"].strip():
+        tail.append("=== PR COMMITS ===\n" + values["commits"].strip())
+    if is_custom and not has_previous_review and values["previous_review"].strip():
+        tail.append("=== PREVIOUS REVIEW & COMMENTS (RE-REVIEW CONTEXT) ===\n" + values["previous_review"].strip())
+    if not has_context and context.strip():
+        tail.append(context)
+    if not has_diff:
+        tail.append(f"=== PR DIFF ===\n{diff}\n")
+    if tail:
+        rendered = rendered.rstrip() + "\n\n" + "\n\n".join(tail)
+        if not rendered.endswith("\n"):
+            rendered += "\n"
+    return rendered
 
 
 def _write_prompt_file(repo_path: Path, prompt: str) -> Path:
@@ -2488,7 +2915,12 @@ def _one_line(s: str, n: int = 200) -> str:
 
 
 def _glob_hit(path: str, pat: str) -> bool:
-    p, g = path.lower(), pat.lower()
+    p, g = path.lower().lstrip("/"), pat.lower()
+    if g.startswith("/"):
+        sub = g[1:]
+        if "/" not in sub:
+            return "/" not in p and fnmatch.fnmatchcase(p, sub)
+        return fnmatch.fnmatchcase(p, sub)
     if "/" not in g:
         return fnmatch.fnmatchcase(p.rsplit("/", 1)[-1], g) or fnmatch.fnmatchcase(p, g)
     if fnmatch.fnmatchcase(p, g):
@@ -2577,17 +3009,8 @@ CLASSIFY_TIER_RE = re.compile(r"^\W*TIER:\s*\**\s*(everyday|deep)\b", re.I | re.
 CLASSIFY_REASON_RE = re.compile(r"^\W*REASON:\s*\**\s*(.+)$", re.I | re.M)
 
 
-def build_classifier_prompt(repo: str, meta: dict[str, Any], diff: str, ccfg: dict[str, Any]) -> str:
-    max_diff = int(ccfg.get("max_diff_chars") or 12000)
-    max_body = int(ccfg.get("max_body_chars") or 2000)
-    files = [f for f in (meta.get("files") or []) if isinstance(f, dict) and f.get("path")]
-    flist = "\n".join(f"  {f['path']} (+{f.get('additions', 0)} -{f.get('deletions', 0)})" for f in files[:150])
-    labels = ", ".join(l.get("name", "") for l in (meta.get("labels") or []) if isinstance(l, dict)) or "(none)"
-    body = (meta.get("body") or "").strip() or "(empty)"
-    d = diff or ""
-    if len(d) > max_diff:
-        d = d[:max_diff] + f"\n… [diff truncated at {max_diff} chars]"
-    return f"""You are the triage classifier for a pull-request review bot. Decide which reviewer tier this PR needs.
+DEFAULT_CLASSIFIER_PROMPT = """\
+You are the triage classifier for a pull-request review bot. Decide which reviewer tier this PR needs.
 Do not use any tools and do not read any files: everything you need is below.
 
 everyday = small or low-risk: docs, config, tests-only, copy/UI text, straightforward bug fixes or features
@@ -2605,18 +3028,137 @@ TIER: everyday|deep
 REASON: <one short sentence>
 
 Repo: {repo}
-Title: {meta.get('title') or ''}
+Title: {title}
 Labels: {labels}
-Size: +{meta.get('additions', 0)} -{meta.get('deletions', 0)} across {meta.get('changedFiles', len(files))} files
+Size: +{additions} -{deletions} across {changed_files} files
 Files:
-{flist}
+{files}
 
 Description:
-{body[:max_body]}
+{body}
 
 Diff:
-{d}
+{diff}
 """
+
+_CLASSIFIER_PLACEHOLDERS = (
+    "repo", "title", "labels", "additions", "deletions",
+    "changed_files", "files", "body", "diff",
+)
+_CLASSIFIER_PLACEHOLDER_RE = re.compile(r"\{(" + "|".join(_CLASSIFIER_PLACEHOLDERS) + r")\}")
+
+
+def resolve_classifier_prompt(entry: dict[str, Any] | None, tcfg: dict[str, Any] | None,
+                              *, base_dir: Path | None = None) -> tuple[str | None, str]:
+    """Resolve optional custom classifier prompt (per-repo > tiers.json classifier > built-in default)."""
+    e = entry if isinstance(entry, dict) else {}
+    ccfg = (tcfg or {}).get("classifier") if isinstance(tcfg, dict) else {}
+    c = ccfg if isinstance(ccfg, dict) else {}
+
+    if e.get("classifier_prompt") is False or e.get("classifier_prompt_file") is False:
+        return None, "built-in default (repo opt-out)"
+
+    for scope, d, ikey, fkey in (
+        ("repo", e, "classifier_prompt", "classifier_prompt_file"),
+        ("tiers", c, "prompt", "prompt_file"),
+    ):
+        inline = d.get(ikey)
+        fpath = d.get(fkey)
+        inline_s = inline if isinstance(inline, str) and inline.strip() else None
+        fpath_s = fpath.strip() if isinstance(fpath, str) and fpath.strip() else None
+        if inline_s and fpath_s:
+            print(f"  ! both {ikey} and {fkey} set ({scope}); using {ikey}", file=sys.stderr)
+        if inline_s:
+            return inline_s, f"{scope} inline"
+        if fpath_s:
+            text, resolved = _load_prompt_file(fpath_s, base_dir=base_dir)
+            if text is not None:
+                return text, f"{scope} file ({resolved})"
+            return None, "built-in default (fallback)"
+    return None, "built-in default"
+
+
+def effective_tiers_config(tcfg: dict[str, Any] | None, entry: dict[str, Any] | None = None,
+                           *, base_dir: Path | None = None) -> dict[str, Any] | None:
+    """Return a non-destructive copy of `tcfg` merged with per-repo rule/classifier overrides from `entry`.
+
+    Supported per-repo keys in repos.json:
+      - `deep_globs`, `everyday_globs`, `deep_labels`, `everyday_labels`: appended to tiers.json rules lists
+      - `tier_rules`: dict overriding keys in tiers.json `rules` directly
+      - `classifier_prompt` / `classifier_prompt_file`: overrides tiers.json `classifier.prompt[_file]`
+    """
+    if not isinstance(tcfg, dict):
+        return tcfg
+    e = entry if isinstance(entry, dict) else {}
+    out = dict(tcfg)
+    rules = dict(tcfg.get("rules") or {})
+    if isinstance(e.get("tier_rules"), dict):
+        for k, v in e["tier_rules"].items():
+            if not str(k).startswith("_"):
+                rules[k] = list(v) if isinstance(v, list) else v
+    for list_key in ("deep_globs", "everyday_globs", "deep_labels", "everyday_labels"):
+        extra = e.get(list_key)
+        if isinstance(extra, list) and extra:
+            base_list = list(rules.get(list_key) or [])
+            seen = {str(x).lower() for x in base_list}
+            for item in extra:
+                s = str(item).strip()
+                if s and s.lower() not in seen:
+                    base_list.append(s)
+                    seen.add(s.lower())
+            rules[list_key] = base_list
+    out["rules"] = rules
+
+    ccfg = dict(tcfg.get("classifier") or {})
+    cprompt, csrc = resolve_classifier_prompt(e, tcfg, base_dir=base_dir)
+    if cprompt is not None:
+        ccfg["_resolved_prompt"] = cprompt
+        ccfg["_resolved_prompt_source"] = csrc
+    out["classifier"] = ccfg
+    return out
+
+
+def build_classifier_prompt(repo: str, meta: dict[str, Any], diff: str, ccfg: dict[str, Any]) -> str:
+    max_diff = int(ccfg.get("max_diff_chars") or 12000)
+    max_body = int(ccfg.get("max_body_chars") or 2000)
+    files = [f for f in (meta.get("files") or []) if isinstance(f, dict) and f.get("path")]
+    flist = "\n".join(f"  {f['path']} (+{f.get('additions', 0)} -{f.get('deletions', 0)})" for f in files[:150])
+    labels = ", ".join(l.get("name", "") for l in (meta.get("labels") or []) if isinstance(l, dict)) or "(none)"
+    body = (meta.get("body") or "").strip() or "(empty)"
+    d = diff or ""
+    if len(d) > max_diff:
+        d = d[:max_diff] + f"\n… [diff truncated at {max_diff} chars]"
+
+    custom = ccfg.get("_resolved_prompt")
+    template = custom if (isinstance(custom, str) and custom.strip()) else DEFAULT_CLASSIFIER_PROMPT
+    values = {
+        "repo": str(repo),
+        "title": str(meta.get("title") or ""),
+        "labels": labels,
+        "additions": str(meta.get("additions", 0)),
+        "deletions": str(meta.get("deletions", 0)),
+        "changed_files": str(meta.get("changedFiles", len(files))),
+        "files": flist,
+        "body": body[:max_body],
+        "diff": d,
+    }
+    rendered = _CLASSIFIER_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], template)
+    if template is not DEFAULT_CLASSIFIER_PROMPT:
+        tail: list[str] = []
+        if "{repo}" not in template and "{title}" not in template:
+            tail.append(
+                f"Repo: {values['repo']}\nTitle: {values['title']}\nLabels: {values['labels']}\n"
+                f"Size: +{values['additions']} -{values['deletions']} across {values['changed_files']} files"
+            )
+        if "{files}" not in template:
+            tail.append(f"Files:\n{values['files']}")
+        if "{body}" not in template:
+            tail.append(f"Description:\n{values['body']}")
+        if "{diff}" not in template:
+            tail.append(f"Diff:\n{values['diff']}")
+        if tail:
+            rendered = rendered.rstrip() + "\n\n" + "\n\n".join(tail) + "\n"
+    return rendered
 
 
 def run_classifier_llm(prompt: str, ccfg: dict[str, Any], harnesses_path: Path
@@ -2688,14 +3230,20 @@ CLASSIFIER_PROMPT_VERSION = "2026-11-13-migrations-tier1"
 
 
 def tier_rules_fingerprint(cfg: dict[str, Any]) -> str:
-    """Hash of everything that decides a tier (rules + classifier model + prompt version). A cached tier
+    """Hash of everything that decides a tier (rules + classifier model + prompt version/custom text). A cached tier
     whose fingerprint differs (or is missing: pre-fingerprint caches) is recomputed, so config edits
-    like dropping migrations from the deep rules apply to PRs classified earlier."""
+    like dropping migrations from the deep rules or adding per-repo deep_globs apply to PRs classified earlier."""
     import hashlib
     ccfg = cfg.get("classifier") or {}
+    custom_p = ccfg.get("_resolved_prompt")
+    prompt_sig = (
+        f"custom:{hashlib.sha256(custom_p.encode('utf-8')).hexdigest()[:16]}"
+        if isinstance(custom_p, str) and custom_p.strip()
+        else CLASSIFIER_PROMPT_VERSION
+    )
     blob = json.dumps({"rules": cfg.get("rules") or {}, "default_tier": cfg.get("default_tier"),
                        "harness": ccfg.get("harness"), "model": ccfg.get("model"),
-                       "fail": ccfg.get("default_tier_on_failure"), "prompt": CLASSIFIER_PROMPT_VERSION},
+                       "fail": ccfg.get("default_tier_on_failure"), "prompt": prompt_sig},
                       sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
@@ -2793,16 +3341,18 @@ def adhoc_entry(repo: str) -> dict[str, Any]:
 
 def apply_tier_for_pr(repo: str, number: int, harnesses_path: Path, *, diff: str | None,
                       override: str | None, info: dict[str, Any] | None = None,
-                      use_cache: bool = True) -> str:
+                      use_cache: bool = True, repo_entry: dict[str, Any] | None = None,
+                      base_dir: Path | None = None) -> str:
     """Classify + activate the tier's models. Returns a short label for artifacts ('' if off).
 
     info (optional, filled in place): cfg, tier, reason, source, meta — used by the
     needs-human-review step after the review is posted."""
-    cfg = load_tiers()
-    if not cfg:
+    raw_cfg = load_tiers()
+    if not raw_cfg:
         set_active_tier(None, None)
         print("    tier=off (tiers.json missing/disabled; pre-tiers models)")
         return ""
+    cfg = effective_tiers_config(raw_cfg, repo_entry, base_dir=base_dir)
     meta = fetch_classify_meta(repo, number)
     tier, reason, source = classify_pr(repo, number, cfg, harnesses_path, diff=diff, override=override,
                                        meta=meta, use_cache=use_cache)
@@ -3465,15 +4015,18 @@ FIX_RUNNERS = {
 }
 
 
-VERDICT_RE = re.compile(r"^VERDICT:\s*(APPROVE|REQUEST_CHANGES)\s*$", re.I | re.M)
+VERDICT_RE = re.compile(
+    r"^\*{0,2}VERDICT:\s*(APPROVE|REQUEST[_ ]CHANGES|COMMENT)\*{0,2}\s*$",
+    re.I | re.M,
+)
 
 
 def parse_verdict(body: str) -> str | None:
-    """Return APPROVE or REQUEST_CHANGES from the harness body, else None."""
+    """Return APPROVE, REQUEST_CHANGES, or COMMENT from the harness body, else None."""
     matches = VERDICT_RE.findall(body or "")
     if not matches:
         return None
-    return matches[-1].upper()
+    return re.sub(r"\s+", "_", matches[-1].upper())
 
 
 def body_without_verdict(body: str) -> str:
@@ -3572,6 +4125,20 @@ def repo_merge_method(entry: dict[str, Any]) -> str:
     return m if m in MERGE_METHODS else "squash"
 
 
+def repo_bool_opt(entry: dict[str, Any] | None, cfg: dict[str, Any] | None,
+                  key: str, default: bool = False) -> bool:
+    """Boolean option in repos.json: per-repo value wins over top-level default, else `default`."""
+    e = entry if isinstance(entry, dict) else {}
+    c = cfg if isinstance(cfg, dict) else {}
+    v = e.get(key)
+    if isinstance(v, bool):
+        return v
+    top = c.get(key)
+    if isinstance(top, bool):
+        return top
+    return default
+
+
 def repo_merge_on_approve(entry: dict[str, Any]) -> bool:
     """Whether self_review APPROVE should admin-merge the author's own PR.
 
@@ -3653,7 +4220,8 @@ def review_request_events(repo: str, number: int, login: str) -> list[str] | Non
 
 def rereview_reason(repo: str, number: int, login: str, data: dict[str, Any],
                     mine: list[dict[str, Any]],
-                    triggers: list[str | None] | None = None) -> tuple[str | None, str | None]:
+                    triggers: list[str | None] | None = None,
+                    *, rereview_on_comment: bool = False) -> tuple[str | None, str | None]:
     """Decide whether a PR login already reviewed deserves another review.
 
     -> (rereview_why, skip_why); at most one is set. (None, None) is never returned for a PR that has
@@ -3661,8 +4229,9 @@ def rereview_reason(repo: str, number: int, login: str, data: dict[str, Any],
     (a) login is in reviewRequests AND a review_requested event for login is newer than login's latest
         submitted review (GitHub clears the request when a review is submitted, so the overseer's own
         fresh review ends the loop).
-    (b) login's latest submitted review is CHANGES_REQUESTED and commits landed after it (by the
-        review's commit oid; falls back to commit dates when the oid is missing).
+    (b) login's latest submitted review is CHANGES_REQUESTED (or COMMENTED when rereview_on_comment=True)
+        and commits landed after it (by the review's commit oid; falls back to commit dates when the oid
+        is missing).
     A failing GitHub call returns skip_why (fail closed: retry next tick, never duplicate).
     """
     ordered = sorted(mine, key=lambda r: _parse_ts(r.get("submittedAt")) or datetime.min.replace(tzinfo=timezone.utc))
@@ -3680,8 +4249,8 @@ def rereview_reason(repo: str, number: int, login: str, data: dict[str, Any],
                 triggers.append(max(newer))
             return (f"re-review: re-requested after your last review ({state} {last.get('submittedAt') or '?'}; "
                     f"re-requested {max(newer)})"), None
-    # (b) new commits after a CHANGES_REQUESTED review
-    if state == "CHANGES_REQUESTED":
+    # (b) new commits after a CHANGES_REQUESTED review (or COMMENTED when rereview_on_comment=True)
+    if state == "CHANGES_REQUESTED" or (rereview_on_comment and state == "COMMENTED"):
         commits = data.get("commits") or []
         head = (data.get("headRefOid") or "").strip().lower()
         sha = ((last.get("commit") or {}).get("oid") or "").strip().lower() if isinstance(last.get("commit"), dict) else ""
@@ -3697,7 +4266,7 @@ def rereview_reason(repo: str, number: int, login: str, data: dict[str, Any],
                 dated = [k.get("committedDate") for k in commits if k.get("committedDate")]
                 triggers.append(max(dated, key=lambda d: _parse_ts(d) or datetime.min.replace(tzinfo=timezone.utc))
                                 if dated else None)
-            return (f"re-review: {new_n} new commit(s) since your CHANGES_REQUESTED "
+            return (f"re-review: {new_n} new commit(s) since your {state} "
                     f"({last.get('submittedAt') or '?'})"), None
     return None, None
 
@@ -3705,15 +4274,17 @@ def rereview_reason(repo: str, number: int, login: str, data: dict[str, Any],
 def existing_review_by(repo: str, number: int, login: str,
                        markers: tuple[str, ...] = (SELF_REVIEW_MARKER,),
                        rereview: bool = False, notes: list[str] | None = None,
-                       triggers: list[str | None] | None = None) -> str | None:
+                       triggers: list[str | None] | None = None,
+                       *, rereview_on_comment: bool = False) -> str | None:
     """Return a human reason if login already reviewed this PR, else None.
 
     Fails CLOSED: if gh can't tell us, return a reason so we skip rather than
     risk a duplicate review (it will be retried on the next tick).
 
     rereview=True (review-mode loop only): a PR login already reviewed is NOT skipped when login was
-    re-requested after the last review, or the last review is CHANGES_REQUESTED and commits landed
-    after it. The "re-review: ..." reason is appended to notes (if given) and None is returned.
+    re-requested after the last review, or the last review is CHANGES_REQUESTED (or COMMENTED when
+    rereview_on_comment=True) and commits landed after it. The "re-review: ..." reason is appended to
+    notes (if given) and None is returned.
     """
     fields = "reviews,comments" + (",reviewRequests,commits,headRefOid" if rereview else "")
     cp = run(["gh", "pr", "view", str(number), "--repo", repo, "--json", fields],
@@ -3734,7 +4305,8 @@ def existing_review_by(repo: str, number: int, login: str,
             if _who(r) == login_l and (r.get("state") or "").upper() != "PENDING"]
     if mine:
         if rereview:
-            why_re, why_skip = rereview_reason(repo, number, login, data, mine, triggers)
+            why_re, why_skip = (rereview_reason(repo, number, login, data, mine, triggers, rereview_on_comment=True)
+                                if rereview_on_comment else rereview_reason(repo, number, login, data, mine, triggers))
             if why_skip:
                 return why_skip
             if why_re:
@@ -3745,7 +4317,10 @@ def existing_review_by(repo: str, number: int, login: str,
         return (f"already has your review ({last.get('state')}, "
                 f"{last.get('submittedAt') or '?'}; {len(mine)} total)")
     marks = [c for c in (data.get("comments") or [])
-             if _who(c) == login_l and (c.get("body") or "").lstrip().startswith(markers)]
+             if _who(c) == login_l and (
+                 (c.get("body") or "").lstrip().startswith(markers)
+                 or (SELF_REVIEW_MARKER in markers and bool(SELF_REVIEW_HIDDEN_RE.search(c.get("body") or "")))
+             )]
     if marks:
         kind = "dependabot" if (marks[-1].get("body") or "").lstrip().startswith("**Overseer dependabot") \
             else "self-review"
@@ -3764,27 +4339,41 @@ def plan_action(mode: str, verdict: str | None, pr: dict[str, Any], login: str,
     return "review"
 
 
-def _clean_body(body: str) -> str:
-    clean = body_without_verdict(body).strip() or "(no written findings)"
+def _clean_body(body: str, *, keep_verdict_line: bool = False) -> str:
+    raw = (body or "").strip() if keep_verdict_line else body_without_verdict(body).strip()
+    clean = raw or "(no written findings)"
     if len(clean) > 60000:
         clean = clean[:60000] + "\n\n… [truncated for GitHub review body]"
     return clean
 
 
 def post_review_comment(repo: str, number: int, verdict: str, body: str,
-                        reviewed_sha: str | None = None, soft_why: str | None = None) -> tuple[bool, str]:
+                        reviewed_sha: str | None = None, soft_why: str | None = None,
+                        *, keep_verdict_line: bool = False) -> tuple[bool, str]:
     """Own PRs: GitHub rejects self APPROVE/REQUEST_CHANGES, so post the review as a comment.
 
     A hidden <!-- overseer-reviewed-sha: … --> marker records the reviewed head so a later
-    tick can tell whether new commits landed after a REQUEST_CHANGES."""
-    clean = f"**Overseer self-review — VERDICT: {verdict}**\n\n"
-    if soft_why is not None and verdict == "APPROVE":
-        clean += (f"_Soft approval: flagged for human review ({soft_why}). Merge is held; a human must give "
-                  "the actual approval._\n\n")
-    clean += _clean_body(body)
-    clean = github_links_only(clean, repo, reviewed_sha, number)
-    if reviewed_sha:
-        clean += f"\n\n<!-- overseer-reviewed-sha: {reviewed_sha} -->"
+    tick can tell whether new commits landed after a REQUEST_CHANGES (or COMMENT).
+    When keep_verdict_line=True, line 1 of `body` is preserved verbatim and a hidden
+    <!-- overseer-self-review: verdict=... --> marker is appended instead of the visible header."""
+    if keep_verdict_line:
+        clean = _clean_body(body, keep_verdict_line=True)
+        if soft_why is not None and verdict == "APPROVE":
+            clean += (f"\n\n_Soft approval: flagged for human review ({soft_why}). Merge is held; "
+                      "a human must give the actual approval._")
+        clean = github_links_only(clean, repo, reviewed_sha, number)
+        clean += f"\n\n<!-- overseer-self-review: verdict={verdict} -->"
+        if reviewed_sha:
+            clean += f"\n<!-- overseer-reviewed-sha: {reviewed_sha} -->"
+    else:
+        clean = f"**Overseer self-review — VERDICT: {verdict}**\n\n"
+        if soft_why is not None and verdict == "APPROVE":
+            clean += (f"_Soft approval: flagged for human review ({soft_why}). Merge is held; a human must give "
+                      "the actual approval._\n\n")
+        clean += _clean_body(body)
+        clean = github_links_only(clean, repo, reviewed_sha, number)
+        if reviewed_sha:
+            clean += f"\n\n<!-- overseer-reviewed-sha: {reviewed_sha} -->"
     cp = run(["gh", "pr", "comment", str(number), "--repo", repo, "--body", clean], timeout=120)
     if cp.returncode != 0:
         return False, (cp.stderr or cp.stdout or "gh pr comment failed").strip()
@@ -3868,28 +4457,34 @@ def admin_merge(repo: str, number: int, method: str, expected_head: str | None =
 SOFT_APPROVAL_MARKER = "**Overseer soft approval"
 
 
-def soft_approval_body(body: str, why: str) -> str:
+def soft_approval_body(body: str, why: str, *, keep_verdict_line: bool = False) -> str:
     return (f"{SOFT_APPROVAL_MARKER} \u2014 VERDICT: APPROVE (pending human review)**\n\n"
             f"This PR is flagged for human review ({why or 'see flag'}). The overseer's verdict is APPROVE, but this "
             "is a soft approval only (a comment, not a formal GitHub approval): a human reviewer must give the "
-            "actual approval.\n\n" + _clean_body(body))
+            "actual approval.\n\n" + _clean_body(body, keep_verdict_line=keep_verdict_line))
 
 
 def submit_github_review(repo: str, number: int, verdict: str, body: str, *,
-                         soft_why: str | None = None, reviewed_sha: str | None = None) -> tuple[bool, str]:
-    """Post approve-with-feedback or request-changes. Never merges.
+                         soft_why: str | None = None, reviewed_sha: str | None = None,
+                         keep_verdict_line: bool = False) -> tuple[bool, str]:
+    """Post approve-with-feedback, request-changes, or comment review. Never merges.
 
     soft_why set (PR flagged for human review) + APPROVE → a COMMENT review (soft approval), never a
-    formal APPROVE: the human must approve. REQUEST_CHANGES is unaffected."""
+    formal APPROVE: the human must approve. REQUEST_CHANGES and explicit COMMENT are unaffected."""
     if soft_why is not None and verdict == "APPROVE":
         cp = run(["gh", "pr", "review", str(number), "--repo", repo, "--comment", "--body",
-                  github_links_only(soft_approval_body(body, soft_why), repo, reviewed_sha, number)], timeout=120)
+                  github_links_only(soft_approval_body(body, soft_why, keep_verdict_line=keep_verdict_line),
+                                    repo, reviewed_sha, number)], timeout=120)
         if cp.returncode != 0:
             return False, (cp.stderr or cp.stdout or "gh pr review failed").strip()
         return True, "COMMENT (soft APPROVE, pending human review)"
-    event = "APPROVE" if verdict == "APPROVE" else "REQUEST_CHANGES"
-    flag = "--approve" if event == "APPROVE" else "--request-changes"
-    clean = github_links_only(_clean_body(body), repo, reviewed_sha, number)
+    if verdict == "COMMENT":
+        event, flag = "COMMENT", "--comment"
+    elif verdict == "APPROVE":
+        event, flag = "APPROVE", "--approve"
+    else:
+        event, flag = "REQUEST_CHANGES", "--request-changes"
+    clean = github_links_only(_clean_body(body, keep_verdict_line=keep_verdict_line), repo, reviewed_sha, number)
     cp = run(
         ["gh", "pr", "review", str(number), "--repo", repo, flag, "--body", clean],
         timeout=120,
@@ -4284,6 +4879,12 @@ def review_one(repo: str, repo_path: Path, pr: dict[str, Any],
                pre: tuple[dict[str, Any] | None, dict[str, list[str]], dict[str, Any]] | None = None,
                tier_override: str | None = None,
                merge_on_approve: bool = True,
+               review_prompt: str | None = None,
+               review_prompt_source: str | None = None,
+               context_from_base: bool = False,
+               keep_verdict_line: bool = False,
+               repo_entry: dict[str, Any] | None = None,
+               base_dir: Path | None = None,
                ) -> Path | None:
     """pre: (authoring, exclude, last_info) from main()'s eligibility pre-check, reused here."""
     print(f"  → PR #{pr['number']}: {pr['title']} [mode={mode}, author={pr_author(pr)}]")
@@ -4292,7 +4893,10 @@ def review_one(repo: str, repo_path: Path, pr: dict[str, Any],
     try:
         with usage_context(repo, number, mode):
             return _review_one(repo, repo_path, pr, harness_data, harnesses_path, mode, merge_method, login,
-                               pre, tier_override, merge_on_approve, number, outcome)
+                               pre, tier_override, merge_on_approve, number, outcome,
+                               review_prompt=review_prompt, review_prompt_source=review_prompt_source,
+                               context_from_base=context_from_base, keep_verdict_line=keep_verdict_line,
+                               repo_entry=repo_entry, base_dir=base_dir)
     finally:
         record_summary(repo, number, "review", "; ".join(outcome) or "no result")
 
@@ -4301,7 +4905,12 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
                 harnesses_path: Path, mode: str, merge_method: str, login: str,
                 pre: tuple[dict[str, Any] | None, dict[str, list[str]], dict[str, Any]] | None,
                 tier_override: str | None, merge_on_approve: bool, number: int,
-                outcome: list[str]) -> Path | None:
+                outcome: list[str], *, review_prompt: str | None = None,
+                review_prompt_source: str | None = None,
+                context_from_base: bool = False,
+                keep_verdict_line: bool = False,
+                repo_entry: dict[str, Any] | None = None,
+                base_dir: Path | None = None) -> Path | None:
     # Stubs go into the throwaway PR worktree only (never the live main clone).
 
     # self_review merge candidates: CI still running → defer (no harness, nothing posted) so the
@@ -4339,15 +4948,39 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
 
         # Context + harness cwd come from the PR-head worktree so local dirty files are ignored.
         diff = fetch_pr_diff(repo, number, wt, pr.get("baseRefName"))
-        context = read_context(wt, changed_paths_from_diff(diff))
-        prompt = build_prompt(repo, pr, context, diff, head_sha=reviewed_sha or pr.get("headRefOid"))
-        print(f"    context_chars={len(context)} diff_chars={len(diff)} prompt_chars={len(prompt)}")
         # Classifier gate: only reached by PRs that will really be reviewed (after skips/defers).
         tier_info: dict[str, Any] = {}
-        tier_label = apply_tier_for_pr(repo, number, harnesses_path, diff=diff, override=tier_override,
-                                       info=tier_info, use_cache=not URL_RUN)
+        tier_kw: dict[str, Any] = {"diff": diff, "override": tier_override, "info": tier_info, "use_cache": not URL_RUN}
+        if repo_entry is not None:
+            tier_kw["repo_entry"] = repo_entry
+            if base_dir is not None:
+                tier_kw["base_dir"] = base_dir
+        tier_label = apply_tier_for_pr(repo, number, harnesses_path, **tier_kw)
         if tier_info:
             tier_info["repo"] = repo
+
+        changed_paths = changed_paths_from_diff(diff)
+        meta_files_list = [f.get("path") for f in ((tier_info.get("meta") or {}).get("files") or [])
+                           if isinstance(f, dict) and f.get("path")]
+        all_changed = list(dict.fromkeys(meta_files_list + changed_paths))
+        if context_from_base:
+            context = read_context_from_base(wt, pr.get("baseRefName"), all_changed)
+        else:
+            context = read_context(wt, all_changed)
+
+        prompt_kwargs: dict[str, Any] = {"prompt_template": review_prompt}
+        if review_prompt is not None:
+            prompt_kwargs["changed_files"] = fetch_changed_files_status(
+                wt, pr.get("baseRefName"), meta=tier_info.get("meta"), diff=diff,
+            )
+            prompt_kwargs.update(fetch_pr_prompt_extras(
+                repo, number, login, pr=pr, meta=tier_info.get("meta"),
+            ))
+        prompt = build_prompt(repo, pr, context, diff, head_sha=reviewed_sha or pr.get("headRefOid"),
+                              **prompt_kwargs)
+        psrc = f" prompt_source={review_prompt_source}" if review_prompt is not None and review_prompt_source else ""
+        csrc = " context=base" if context_from_base else ""
+        print(f"    context_chars={len(context)} diff_chars={len(diff)} prompt_chars={len(prompt)}{psrc}{csrc}")
 
         default_cd = int(harness_data.get("default_cooldown_minutes") or 15)
         if pre is not None:
@@ -4402,7 +5035,10 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
             print(f"    harness: {hid} model={_model_label(hid)} timeout={harness_timeout() // 60}m (in worktree, no CLI -w)")
             try:
                 # Always pass the worktree path — never the main checkout, never harness --worktree.
-                cp = runner(wt, prompt)
+                if review_prompt is not None and runner in (run_muse, run_antigravity):
+                    cp = runner(wt, prompt, pointer_tail=CUSTOM_PROMPT_POINTER_TAIL)
+                else:
+                    cp = runner(wt, prompt)
             except subprocess.TimeoutExpired:
                 _note_harness_result()
                 print(f"    ! {hid} timed out after {harness_timeout() // 60} min (hang guard); trying next",
@@ -4478,21 +5114,22 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
             else:
                 if soft_why is not None:
                     print(f"    soft approval: flagged for human review ({soft_why}); APPROVE posted as a comment")
+                post_kw: dict[str, Any] = {"reviewed_sha": reviewed_sha, "soft_why": soft_why}
+                if keep_verdict_line:
+                    post_kw["keep_verdict_line"] = True
                 if own:
                     # Own PR (self_review, or review mode via --pr / URL / "/overseer review"):
                     # GitHub rejects both self APPROVE and self REQUEST_CHANGES → post a
-                    # "**Overseer self-review — VERDICT: X**" comment instead. Posting only:
-                    # merge eligibility stays plan_action(), which merges only in self_review.
-                    ok, detail = post_review_comment(repo, number, verdict, body, reviewed_sha=reviewed_sha,
-                                                     soft_why=soft_why)
+                    # comment instead. Posting only: merge eligibility stays plan_action(),
+                    # which merges only in self_review.
+                    ok, detail = post_review_comment(repo, number, verdict, body, **post_kw)
                 else:
-                    ok, detail = submit_github_review(repo, number, verdict, body, soft_why=soft_why,
-                                                      reviewed_sha=reviewed_sha)
+                    ok, detail = submit_github_review(repo, number, verdict, body, **post_kw)
                 if soft_why is not None:
                     outcome.append("soft approval (needs human review)")
                 if ok:
                     print(f"    github: {detail}")
-                    state_key = ("needs_human" if soft_why is not None else
+                    state_key = ("needs_human" if (soft_why is not None or verdict == "COMMENT") else
                                  "approved" if verdict == "APPROVE" else "changes_requested")
                     if set_pr_state(repo, number, state_key) is not None:
                         label_done = True
@@ -4571,7 +5208,14 @@ def _review_one(repo: str, repo_path: Path, pr: dict[str, Any], harness_data: di
 #   * commits landed after it   → "rereview" (normal review_one; skip gate bypassed)
 #   * no new commits             → "fix" (auto only when address_feedback is on; capped)
 # APPROVE / anything else keeps the old one-shot behavior (skip unless --force).
-SELF_VERDICT_RE = re.compile(r"^\**\s*Overseer self-review\s*[—-]+\s*VERDICT:\s*(APPROVE|REQUEST_CHANGES)", re.I)
+SELF_VERDICT_RE = re.compile(
+    r"^\**\s*Overseer self-review\s*[—-]+\s*VERDICT:\s*(APPROVE|REQUEST_CHANGES|COMMENT)",
+    re.I,
+)
+SELF_REVIEW_HIDDEN_RE = re.compile(
+    r"<!--\s*overseer-self-review:\s*verdict=(APPROVE|REQUEST_CHANGES|COMMENT)\s*-->",
+    re.I,
+)
 REVIEWED_SHA_RE = re.compile(r"<!--\s*overseer-reviewed-sha:\s*([0-9a-f]{7,40})\s*-->", re.I)
 FIX_STATUS_RE = re.compile(r"^\W*FIX_STATUS:\s*\**\s*(APPLIED|NO_CHANGES|CANNOT_FIX)\b", re.I | re.M)
 DEFAULT_MAX_FIX_ATTEMPTS = 2
@@ -4614,11 +5258,15 @@ def fetch_feedback_state(repo: str, number: int, login: str) -> dict[str, Any] |
                        "sha": ((r.get("commit") or {}).get("oid") if isinstance(r.get("commit"), dict) else None)})
     for c in data.get("comments") or []:
         body = (c.get("body") or "").lstrip()
-        if _who(c) != login_l or not body.startswith(SELF_REVIEW_MARKER):
+        if _who(c) != login_l:
+            continue
+        mh = SELF_REVIEW_HIDDEN_RE.search(body)
+        if not body.startswith(SELF_REVIEW_MARKER) and not mh:
             continue
         m = SELF_VERDICT_RE.match(body)
         ms = REVIEWED_SHA_RE.search(body)
-        events.append({"source": "self-review comment", "verdict": (m.group(1).upper() if m else "UNKNOWN"),
+        v = m.group(1).upper() if m else (mh.group(1).upper() if mh else "UNKNOWN")
+        events.append({"source": "self-review comment", "verdict": v,
                        "at": c.get("createdAt"), "body": body, "sha": ms.group(1) if ms else None})
     events.sort(key=lambda e: _parse_ts(e["at"]) or datetime.min.replace(tzinfo=timezone.utc))
     latest = events[-1] if events else None
@@ -4660,7 +5308,8 @@ def save_fix_state(repo: str, number: int, state: dict[str, Any]) -> None:
 
 
 def self_review_gate(st: dict[str, Any], fix_state: dict[str, Any], *, address_feedback: bool,
-                     explicit_fix: bool, max_fix: int, force: bool) -> tuple[str, str]:
+                     explicit_fix: bool, max_fix: int, force: bool,
+                     rereview_on_comment: bool = False) -> tuple[str, str]:
     """→ (action, why); action ∈ review | rereview | fix | skip."""
     latest = st.get("latest")
     if not latest:
@@ -4668,6 +5317,10 @@ def self_review_gate(st: dict[str, Any], fix_state: dict[str, Any], *, address_f
     when = latest.get("at") or "?"
     desc = f"{latest['verdict']} ({latest['source']}, {when}; {st['count']} total)"
     if latest["verdict"] != "REQUEST_CHANGES":
+        if rereview_on_comment and latest["verdict"] in ("COMMENT", "COMMENTED") and not explicit_fix:
+            n_new = len(st.get("new_commits") or [])
+            if n_new:
+                return "rereview", f"latest is {desc}; {n_new} new commit(s) since → re-review"
         return "skip", f"already has your overseer verdict {desc}"
     n_new = len(st.get("new_commits") or [])
     attempts = fix_state.get("attempts") or []
@@ -6018,6 +6671,10 @@ def main() -> int:
         mode = repo_review_mode(entry)
         merge_method = repo_merge_method(entry)
         merge_on_approve = repo_merge_on_approve(entry)
+        repo_prompt, repo_prompt_source = resolve_review_prompt(entry, repos_cfg, base_dir=repos_path.parent)
+        ctx_from_base = repo_bool_opt(entry, repos_cfg, "context_from_base", False)
+        rereview_comment = repo_bool_opt(entry, repos_cfg, "rereview_on_comment", False)
+        keep_verdict = repo_bool_opt(entry, repos_cfg, "keep_verdict_line", False)
         if mode == "self_review":
             mode_label = ("self_review, merge_on_approve=false" if not merge_on_approve
                           else f"self_review, merge_on_approve={merge_method}")
@@ -6044,7 +6701,8 @@ def main() -> int:
                 url_failed = True
                 continue
         else:
-            prs, empty_msg = list_candidate_prs(repo, login, mode)
+            prs, empty_msg = (list_candidate_prs(repo, login, mode, rereview_on_comment=True)
+                              if rereview_comment else list_candidate_prs(repo, login, mode))
             if not prs:
                 print(empty_msg)
                 continue
@@ -6097,9 +6755,13 @@ def main() -> int:
                 if args.force and not args.address_feedback:
                     action, why = "review", "--force"
                 else:
-                    action, why = self_review_gate(st, load_fix_state(repo, num), address_feedback=auto_fix,
-                                                   explicit_fix=args.address_feedback, max_fix=max_fix,
-                                                   force=args.force)
+                    gate_kw: dict[str, Any] = {
+                        "address_feedback": auto_fix, "explicit_fix": args.address_feedback,
+                        "max_fix": max_fix, "force": args.force,
+                    }
+                    if rereview_comment:
+                        gate_kw["rereview_on_comment"] = True
+                    action, why = self_review_gate(st, load_fix_state(repo, num), **gate_kw)
                 if action == "skip":
                     # Quiet: no leading "!" so cron-run.sh doesn't log idle skips.
                     print(f"  skip PR #{num} by {pr_author(pr) or '?'}: {pr['title']} → {why}")
@@ -6127,7 +6789,7 @@ def main() -> int:
                 re_notes: list[str] = []
                 re_triggers: list[str | None] = []
                 why = existing_review_by(repo, num, login, rereview=True, notes=re_notes,
-                                         triggers=re_triggers)
+                                         triggers=re_triggers, rereview_on_comment=rereview_comment)
                 if not why:
                     held = withheld_human_review_by(repo, num)
                     if held and re_notes:
@@ -6211,6 +6873,8 @@ def main() -> int:
                 else:
                     plan = "submit review only, never merge"
                 print(f"  would review PR #{pr['number']} by {pr_author(pr) or '?'}: {pr['title']} → {plan}")
+                if repo_prompt is not None:
+                    print(f"    review prompt (dry-run): {repo_prompt_source}")
                 if labels_active(repo):
                     print(f'    labels (dry-run): would set "{STATE_LABELS["in_progress"][0]}", then '
                           f'"{STATE_LABELS["approved"][0]}" / "{STATE_LABELS["changes_requested"][0]}" '
@@ -6223,7 +6887,8 @@ def main() -> int:
                     if exclude:
                         why = f"excluded {', '.join(exclude)} (latest commit); {why}"
                     print(f"    harness pick (dry-run): {h['id']} ({why})")
-                    tcfg = load_tiers()
+                    raw_tcfg = load_tiers()
+                    tcfg = effective_tiers_config(raw_tcfg, entry, base_dir=repos_path.parent) if raw_tcfg else None
                     m_, d_, f_ = None, None, False
                     if tcfg:
                         m_ = fetch_classify_meta(repo, num)
@@ -6278,7 +6943,13 @@ def main() -> int:
             out = review_one(repo, path, pr, harness_data, harnesses_path,
                              mode=mode, merge_method=merge_method, login=login,
                              pre=(authoring, exclude, last_info), tier_override=entry.get("tier"),
-                             merge_on_approve=merge_on_approve)
+                             merge_on_approve=merge_on_approve,
+                             review_prompt=repo_prompt,
+                             review_prompt_source=repo_prompt_source,
+                             context_from_base=ctx_from_base,
+                             keep_verdict_line=keep_verdict,
+                             repo_entry=entry,
+                             base_dir=repos_path.parent)
             if out or HARNESS_RESULTS > before:
                 attempts += 1
             else:

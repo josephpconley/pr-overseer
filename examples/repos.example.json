@@ -6,6 +6,9 @@
   "address_feedback": true,
   "address_feedback_notes": "self_review only: when the latest overseer verdict on your own PR is REQUEST_CHANGES and no commits landed since, true = cron runs a harness (never the one that made the latest commit) to fix it, commits with an Overseer-Fix-By trailer and pushes to the PR branch (no force); next tick re-reviews. Capped at max_fix_attempts per PR (state: reviews/<owner>__<repo>/FIX-PR-N.json). Per-repo address_feedback overrides this. false = never auto-push; run `pr-overseer-review --address-feedback --repo R --pr N` by hand. RC + new commits always gets a re-review regardless.",
   "max_fix_attempts": 2,
+  "review_prompt": null,
+  "review_prompt_file": null,
+  "review_prompt_notes": "Optional custom PR review prompt (top-level default or per-repo override). Set review_prompt to an inline template string or review_prompt_file to a path (e.g. \"review-prompt.md\", copied from examples/review-prompt.example.md; relative paths resolve next to repos.json). Placeholders: {repo}, {number}, {title}, {url}, {branch}, {draft}, {head_sha}, {cite_files_rule}, {context}, {diff}, {body}, {changed_files}, {commits}, {previous_review}, {ci_status} (missing metadata/description/changed-files/commits/previous-review/context/diff are auto-appended for custom prompts; unknown braces are left as-is). Verdicts support approve, request changes (or request_changes), and comment. Optional booleans (top-level or per-repo): context_from_base (load AGENTS.md/CLAUDE.md from base branch), keep_verdict_line (preserve Verdict: line & line 1 on own-PR comments), rereview_on_comment (auto-re-review when new commits land after COMMENT). Per-repo tier overrides: deep_globs / everyday_globs / deep_labels / everyday_labels (appended to tiers.json rules; leading '/' anchors to repo root), tier_rules (override rules keys), classifier_prompt / classifier_prompt_file.",
   "repos": [
     {
       "repo": "your-org/your-repo",

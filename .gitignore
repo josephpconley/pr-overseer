@@ -27,6 +27,7 @@
 repos.json
 harnesses.json
 tiers.json
+review-prompt.md
 crontab.current
 logs/
 reviews/

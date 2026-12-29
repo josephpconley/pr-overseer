@@ -70,13 +70,31 @@ Edit `repos.json`, `harnesses.json`, and `tiers.json` anytime.
 
 ## Config files (gitignored)
 
-`repos.json`, `harnesses.json`, and `tiers.json` are not committed, so the local repo list, GitHub login, and harness cooldowns never enter git history. Copy the examples to the repo root (drop the `.example` suffix) and edit them:
+`repos.json`, `harnesses.json`, `tiers.json`, and `review-prompt.md` are not committed, so the local repo list, GitHub login, custom review prompt, and harness cooldowns never enter git history. Copy the examples to the repo root (drop the `.example` suffix) and edit them:
 
 ```bash
 cp examples/repos.example.json repos.json
 cp examples/harnesses.example.json harnesses.json
 cp examples/tiers.example.json tiers.json
+cp examples/review-prompt.example.md review-prompt.md   # optional; defaults to the same built-in prompt
 ```
+
+### Custom review prompt (`repos.json` → `review_prompt` / `review_prompt_file`)
+
+By default, `build_prompt()` uses `DEFAULT_REVIEW_PROMPT` (identical to `examples/review-prompt.example.md`). You can customize it globally at the top level of `repos.json` or per repo inside `repos[]`:
+
+- `"review_prompt_file"`: path to a Markdown/text template (e.g. `"review-prompt.md"`; `~` expanded, relative paths resolved next to `repos.json`).
+- `"review_prompt"`: inline template string (if both are set at the same level, `review_prompt` wins).
+- Precedence: per-repo → top-level `repos.json` → built-in `DEFAULT_REVIEW_PROMPT`. A per-repo `"review_prompt": false` opts that repo back into the built-in default. If a configured file is missing or empty, the overseer logs a warning and falls back to the built-in default.
+- **3-way verdicts**: Overseer parses `Verdict: approve`, `Verdict: request changes` (or `REQUEST_CHANGES`), and `Verdict: comment` (case-insensitive). `COMMENT` posts a GitHub `COMMENT` review (never approves, sets `overseer: needs human` when labels are on).
+- **Rich PR context & placeholders**: Supported placeholders are `{repo}`, `{number}`, `{title}`, `{url}`, `{branch}`, `{draft}`, `{head_sha}`, `{cite_files_rule}`, `{context}`, `{diff}`, `{body}`, `{changed_files}`, `{commits}`, `{previous_review}`, `{ci_status}`. Unknown `{...}` braces are left untouched, and values are substituted in a single pass. If a custom prompt omits placeholders (e.g. a pasted Markdown instruction file), Overseer automatically prepends a read-only/no-`gh` runtime note and appends PR metadata, CI checks, PR description, full `git diff --name-status` (including renames/deletes), commits, prior overseer review + subsequent comments (for re-reviews), `{context}`, and `{diff}`.
+- **Companion booleans** (top-level or per-repo in `repos.json`, default `false`):
+  - `"context_from_base": true` — loads root and app-level `AGENTS.md`/`CLAUDE.md` from `origin/<base>` instead of the PR head so PR edits cannot alter review rules (and notes any modified guide files).
+  - `"keep_verdict_line": true` — keeps the `Verdict:` line in the posted GitHub body and uses a hidden HTML marker (`<!-- overseer-self-review: verdict=... -->`) on own-PR comments so line 1 is preserved verbatim.
+  - `"rereview_on_comment": true` — automatically re-reviews when new commits land after a `COMMENT` review (not only after `REQUEST_CHANGES`).
+- **Per-repo tier rules & custom classifier prompt** (keeps `everyday` vs `deep` active):
+  - Per-repo `deep_globs`, `everyday_globs`, `deep_labels`, `everyday_labels` in `repos.json` extend `tiers.json`'s `rules` lists for that repo (leading `/` anchors a pattern to the repo root, e.g. `"/AGENTS.md"`, `"/history/**"`). `tier_rules` overrides keys in `rules` directly.
+  - Custom classifier prompt: `tiers.json` → `classifier.prompt` / `classifier.prompt_file` or per-repo `repos.json` → `classifier_prompt` / `classifier_prompt_file` (automatically hashed into `TIER-PR-N.json` cache fingerprints).
 
 ## Model tiers + classifier gate (`tiers.json`, added 2026-11-13)
 Every PR the overseer is about to review (after the Dependabot skip, the already-reviewed skip, the no-harness

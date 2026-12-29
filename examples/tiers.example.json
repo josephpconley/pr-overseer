@@ -15,7 +15,9 @@
     "timeout_seconds": 240,
     "default_tier_on_failure": "deep",
     "max_diff_chars": 12000,
-    "max_body_chars": 2000
+    "max_body_chars": 2000,
+    "prompt": null,
+    "prompt_file": null
   },
   "rules": {
     "_notes": "Globs are case-insensitive fnmatch on the repo-relative path ('*' also crosses '/'; a leading '**/' also matches at the repo root; a pattern with no '/' matches the file name). Evaluation order: deep_labels, deep_globs, manifest major-version bump, large-diff limits -> deep; then all-files-in everyday_globs (<= everyday_globs_max_lines) or small-diff limits -> everyday; otherwise the classifier model decides. Migrations are NOT a deep rule (Joe, 2026-11-13: migrations are safer and can be tier 1): migration paths, *.sql and the `migration` label fall through to the normal flow (everyday if small, otherwise the classifier, which can still pick deep).",
