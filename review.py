@@ -6007,16 +6007,20 @@ def run_harness_chain(wt: Path, prompt: str, harnesses_path: Path,
                       runners: dict[str, Any] | None = None,
                       exclude: dict[str, list[str]] | None = None,
                       context: str = "",
+                      accept: Callable[[str], str | None] | None = None,
                       ) -> tuple[str, subprocess.CompletedProcess[str]] | None:
     """Same harness order/cooldown/failover as review_one (no --model). Returns (harness_id, cp).
 
     runners: alternate runner map (FIX_RUNNERS for the write-enabled fix path).
-    exclude: harness ids never to use (e.g. latest-commit author)."""
+    exclude: harness ids never to use (e.g. latest-commit author).
+    accept: optional check of a finished harness body; returns None to accept it, or a short reason
+        (e.g. "no Dependabot verdict") to reject it and fail over to the next harness."""
     runner_map = runners or RUNNERS
     exclude = exclude or {}
     harness_data = load_json(harnesses_path)
     default_cd = int(harness_data.get("default_cooldown_minutes") or 15)
     tried: list[str] = []
+    rejected: list[str] = []
     while True:
         harness_data = load_json(harnesses_path)
         avail = available_harnesses(harness_data)
@@ -6026,6 +6030,9 @@ def run_harness_chain(wt: Path, prompt: str, harnesses_path: Path,
         candidates = [h for h in avail if h["id"] not in tried and h["id"] not in exclude]
         if not candidates:
             print("    ! all harnesses failed / excluded for this PR", file=sys.stderr)
+            if rejected:
+                print(f"    ! no usable result from any harness ({', '.join(rejected)} rejected); "
+                      f"nothing posted, retry next run", file=sys.stderr)
             return None
         h, pick_why = pick_harness(candidates, {}, harness_data.get("harnesses", []), tried)
         hid = h["id"]
@@ -6068,7 +6075,29 @@ def run_harness_chain(wt: Path, prompt: str, harnesses_path: Path,
             if clear_harness_auth_alert(harnesses_path, hid):
                 print(f"    harness-auth cleared for {hid} (harness succeeded)")
         print(f"    harness_exit={cp.returncode} harness_stdout_chars={len(cp.stdout or '')} model={_model_label(hid)}")
+        if accept is not None:
+            why = accept((cp.stdout or "").strip() or (cp.stderr or "").strip())
+            if why:
+                print(f"    ! {hid} returned {why}; trying next harness", file=sys.stderr)
+                rejected.append(hid)
+                continue
         return hid, cp
+
+
+def dependabot_output_problem(body: str) -> str | None:
+    """Why a finished Dependabot triage output is unusable (fail over), or None if it is usable.
+
+    Dec 30, 2026 (Joe): Cursor returned only a short preamble with no DEPENDABOT_VERDICT on 19 PRs and
+    triage defaulted each to HOLD and posted it. Like regular reviews (commits 78a054c, 837ad33), a
+    missing verdict or cut-off / narration-only output is an unfinished triage, never a verdict."""
+    verdict, _ = parse_dependabot_verdict(body or "")
+    if verdict is None:
+        return "no Dependabot verdict"
+    clean = DEPENDABOT_RATIONALE_RE.sub("", DEPENDABOT_VERDICT_RE.sub("", body or ""))
+    cutoff = cutoff_review_reason(clean, verdict)
+    if cutoff:
+        return f"cut-off Dependabot triage ({cutoff})"
+    return None
 
 
 def write_dependabot_artifact(repo: str, meta: dict[str, Any], text: str) -> Path:
@@ -6153,7 +6182,8 @@ def _triage_dependabot_one(entry: dict[str, Any], repo_path: Path, pr: dict[str,
                 print(f"    tier={dtier} source=dependabot reason=tiers.json dependabot_tier")
             try:
                 res = run_harness_chain(wt, prompt, harnesses_path, muse_tail=DEPENDABOT_MUSE_TAIL,
-                                        context=f"dependabot {repo}#{number}")
+                                        context=f"dependabot {repo}#{number}",
+                                        accept=dependabot_output_problem)
             finally:
                 set_active_tier(None, None)
             if res is None:
@@ -6163,9 +6193,9 @@ def _triage_dependabot_one(entry: dict[str, Any], repo_path: Path, pr: dict[str,
             body = rewrite_local_links(body, repo, meta.get("headRefOid"), link_roots(repo_path, wt))
             verdict, rationale = parse_dependabot_verdict(body)
             if verdict is None:
-                print("    ! no DEPENDABOT_VERDICT line; failing closed to HOLD", file=sys.stderr)
-                verdict = "HOLD"
-                rationale = rationale or "Harness gave no parseable verdict; needs a human look."
+                # Defensive: run_harness_chain(accept=...) already rejects these. Never invent a HOLD.
+                print("    ! no DEPENDABOT_VERDICT line; nothing posted, retry next run", file=sys.stderr)
+                return "error"
             print(f"    harness verdict: {verdict} — {rationale[:200]}")
 
         # Gate SAFE_MERGE on CI + mergeability (prefer CI green).
